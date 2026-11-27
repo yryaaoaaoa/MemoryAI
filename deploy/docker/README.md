@@ -8,7 +8,7 @@
 
 工作流运行后端测试、前端测试和构建、部署脚本测试，随后通过 SSH 和 rsync 增量上传部署包，并校验完整包的 SHA256。发布包采用未压缩 tar，让 rsync 复用服务器上已有的 JAR 依赖字节，传输时再压缩变化部分。服务器需安装 rsync，并保留 `/opt/memoryai/incoming/release.tar` 作为下一次传输的比较基准。
 
-服务器先构建新镜像，再更新前后端容器并检查 Nginx 与 API。发布不重建 MySQL、Redis 或 ES，不执行数据库迁移，不清除数据卷。应用启动或代理检查失败时恢复上一版应用，工作流仍显示失败。
+服务器构建新镜像后会单独启动 MySQL，复用已有容器和数据卷，最多等待 300 秒让业务账号的查询通过健康检查。随后执行数据库迁移，再更新前后端容器并检查 Nginx 与 API。MySQL 未就绪或迁移失败时，发布在替换前后端之前停止。应用启动或代理检查失败时恢复上一版应用，工作流仍显示失败。
 
 部署使用独立账号 `memoryai-deploy`，账号具有 Docker 管理权限。仓库 Secrets 包含 `DEPLOY_HOST`、`DEPLOY_USER`、`DEPLOY_SSH_KEY`、`DEPLOY_KNOWN_HOSTS`。业务 API Key 和数据库密码保留在服务器 `/opt/memoryai/.env`，不上传 GitHub。
 
@@ -52,7 +52,7 @@ docker compose up -d --wait --wait-timeout 240
 docker compose ps -a
 ```
 
-默认访问 `http://服务器IP/`，只有网页端口 80 映射到宿主机。数据库、Redis、ES 和后端不映射公网端口。HTTP 部署设置 `COOKIE_SECURE=false`；接入 HTTPS 后改为 `true` 并配置反向代理。当前配置不提供 TLS。
+新安装默认使用宿主机 80 端口。当前生产服务器在 `/opt/memoryai/.env` 中设置 `WEB_PORT=8081`，访问地址为 `http://服务器IP:8081/`。数据库、Redis、ES 和后端不映射公网端口。HTTP 部署设置 `COOKIE_SECURE=false`；接入 HTTPS 后改为 `true` 并配置反向代理。当前配置不提供 TLS。
 
 首次启动自动创建空 MySQL 数据库和 `knowledge_chunk` 索引，RAG 默认开启。索引使用 1024 维向量，对应 `BAAI/bge-m3`，更换嵌入模型时必须同步核对向量维度。已有索引会保留，初始化服务不会覆盖它。
 

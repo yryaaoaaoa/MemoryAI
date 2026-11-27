@@ -103,4 +103,7 @@ jobs:
             "$RUNNER_TEMP/memoryai.tar" "$target:/opt/memoryai/incoming/release.tar"
           scp "${options[@]}" deploy/docker/deploy.sh "$target:/opt/memoryai/incoming/$RELEASE_TAG.sh"
           ssh "${options[@]}" "$target" "bash '/opt/memoryai/incoming/$RELEASE_TAG.sh' '$RELEASE_TAG' '$RELEASE_CHECKSUM'"
-          printf '### Published\n\nCommit: `%s`\n\n[Open MemoryAI](http://%s/)\n' "$GITHUB_SHA" "$DEPLOY_HOST" >> "$GITHUB_STEP_SUMMARY"
+          printf '### Published\n\nCommit: `%s`\n' "$GITHUB_SHA" >> "$GITHUB_STEP_SUMMARY"
+          if binding=$(ssh "${options[@]}" "$target" 'bash /opt/memoryai/current/compose.sh port web 80') && [[ ${binding##*:} =~ ^[0-9]+$ ]]; then
+            printf '\n[Open MemoryAI](http://%s:%s/)\n' "$DEPLOY_HOST" "${binding##*:}" >> "$GITHUB_STEP_SUMMARY"
+          fi

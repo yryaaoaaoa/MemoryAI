@@ -19,6 +19,8 @@ bash "$release/compose.sh" config --quiet
 # Finish building before replacing the running application.
 bash "$release/compose.sh" --progress plain build backend web
 
+# Start the existing database and wait for its SQL health check before migration.
+bash "$release/compose.sh" up -d --no-deps --no-recreate --wait --wait-timeout 300 mysql
 # Additive schema upgrade runs before replacing the application. The previous
 # version ignores this nullable column, so application rollback remains valid.
 bash "$release/compose.sh" exec -T mysql sh -c 'MYSQL_PWD="$MYSQL_PASSWORD" mysql --default-character-set=utf8mb4 -u"$MYSQL_USER" "$MYSQL_DATABASE"' \

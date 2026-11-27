@@ -49,9 +49,10 @@ directory = Path(args[args.index("--project-directory") + 1])
 new_release = directory.name != "bootstrap"
 scenario = os.environ.get("SCENARIO", "success")
 if new_release and ((scenario == "build" and "build" in args) or
-                    (scenario == "health" and "up" in args) or
+                    (scenario == "mysql-start" and "up" in args and args[-1] == "mysql") or
+                    (scenario == "health" and "up" in args and args[-2:] == ["backend", "web"]) or
                     (scenario == "proxy" and "wget" in args) or
-                    (scenario == "migration" and "mysql" in args)):
+                    (scenario == "migration" and "exec" in args and "mysql" in args)):
     sys.exit(1)
 if "wget" in args:
     print('{"code":200,"data":{"records":[]}}')
@@ -74,8 +75,13 @@ if "wget" in args:
         for call in self.calls():
             self.assertNotIn("down", call)
             if "up" in call:
-                self.assertEqual(call[-2:], ["backend", "web"])
                 self.assertIn("--no-deps", call)
+                if call[-1] == "mysql":
+                    self.assertIn("--no-recreate", call)
+                    self.assertIn("--wait", call)
+                    self.assertNotIn("--force-recreate", call)
+                else:
+                    self.assertEqual(call[-2:], ["backend", "web"])
 
     def test_success_switches_current_after_build_and_preserves_data(self):
         result = self.run_deploy()
@@ -83,10 +89,13 @@ if "wget" in args:
         self.assertEqual((self.base / "current").resolve().name, TAG)
         self.assertEqual((self.base / "previous").resolve(), self.previous)
         calls = self.calls()
-        self.assertLess(next(i for i,c in enumerate(calls) if "build" in c),
-                        next(i for i,c in enumerate(calls) if "up" in c))
-        self.assertLess(next(i for i,c in enumerate(calls) if "mysql" in c),
-                        next(i for i,c in enumerate(calls) if "up" in c))
+        build = next(i for i, c in enumerate(calls) if "build" in c)
+        database = next(i for i, c in enumerate(calls) if "up" in c and c[-1] == "mysql")
+        migration = next(i for i, c in enumerate(calls) if "exec" in c and "mysql" in c)
+        application = next(i for i, c in enumerate(calls) if "up" in c and c[-2:] == ["backend", "web"])
+        self.assertLess(build, database)
+        self.assertLess(database, migration)
+        self.assertLess(migration, application)
         self.assert_data_preserved()
 
     def test_failed_health_check_restores_previous_and_reports_failure(self):
@@ -94,7 +103,7 @@ if "wget" in args:
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("Previous application version restored", result.stderr)
         self.assertEqual((self.base / "current").resolve(), self.previous)
-        self.assertEqual(len([c for c in self.calls() if "up" in c]), 2)
+        self.assertEqual(len([c for c in self.calls() if "up" in c and c[-2:] == ["backend", "web"]]), 2)
         self.assert_data_preserved()
 
     def test_failed_proxy_check_also_rolls_back(self):
@@ -118,10 +127,18 @@ if "wget" in args:
         self.assertEqual((self.base / "current").resolve(), self.previous)
         self.assert_data_preserved()
 
+    def test_mysql_unavailable_stops_before_migration(self):
+        result = self.run_deploy("mysql-start")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertFalse(any("exec" in c and "mysql" in c for c in self.calls()))
+        self.assertFalse(any("up" in c and c[-2:] == ["backend", "web"] for c in self.calls()))
+        self.assertEqual((self.base / "current").resolve(), self.previous)
+        self.assert_data_preserved()
+
     def test_failed_migration_does_not_replace_running_containers(self):
         result = self.run_deploy("migration")
         self.assertNotEqual(result.returncode, 0)
-        self.assertFalse(any("up" in c for c in self.calls()))
+        self.assertFalse(any("up" in c and c[-2:] == ["backend", "web"] for c in self.calls()))
         self.assertEqual((self.base / "current").resolve(), self.previous)
         self.assert_data_preserved()
 
