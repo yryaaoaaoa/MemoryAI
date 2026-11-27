@@ -19,6 +19,16 @@ export interface ChatSessionDTO {
   updatedAt: string
 }
 
+export interface ChatMessageDTO {
+  id: number
+  sessionId: number
+  role: string
+  content: string | null
+  messageOrder: number
+  metadata: string | null
+  createdAt: string
+}
+
 export const ragApi = {
   // ===== 会话管理 =====
   createSession() {
@@ -26,11 +36,11 @@ export const ragApi = {
   },
 
   listSessions() {
-    return request.get<any, any[]>('/api/sessions')
+    return request.get<unknown, ChatSessionDTO[]>('/api/sessions')
   },
 
   getMessages(sessionId: number) {
-    return request.get<any, any[]>(`/api/sessions/${sessionId}/messages`)
+    return request.get<unknown, ChatMessageDTO[]>(`/api/sessions/${sessionId}/messages`)
   },
 
   deleteSession(sessionId: number) {

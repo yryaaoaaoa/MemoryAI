@@ -19,6 +19,18 @@ interface StoredTreeState extends Omit<LearningTreeState, 'note'> { note: Stored
 function readNote({ sourceSnapshot, ...note }: StoredNote): LearningNote {
   return { ...note, sources: JSON.parse(sourceSnapshot) }
 }
+
+function readTreeState(state: Partial<StoredTreeState> | null | undefined): LearningTreeState {
+  const status = state?.status
+  return {
+    note: typeof state?.note?.sourceSnapshot === 'string' ? readNote(state.note) : null,
+    status: status === 'pending' || status === 'updated' || status === 'unchanged' || status === 'failed' ? status : 'idle',
+    nodeId: typeof state?.nodeId === 'string' ? state.nodeId : null,
+    messageId: typeof state?.messageId === 'number' ? state.messageId : null,
+    error: typeof state?.error === 'string' ? state.error : null,
+  }
+}
+
 export const notesApi = {
   async list(params: { query?: string; status?: string; page: number; size: number }) {
     const result = await request.get<any, { records: StoredNote[]; total: number }>('/api/learning-notes', { params })
@@ -28,12 +40,12 @@ export const notesApi = {
   remove(id: number) { return request.delete(`/api/learning-notes/${id}`) },
   openTree(id: number) { return request.post<any, number>(`/api/learning-notes/${id}/open`) },
   async learningTree(sessionId: number): Promise<LearningTreeState> {
-    const state = await request.get<any, StoredTreeState>(`/api/sessions/${sessionId}/learning-tree`)
-    return { ...state, note: state.note ? readNote(state.note) : null }
+    const state = await request.get<unknown, Partial<StoredTreeState> | null>(`/api/sessions/${sessionId}/learning-tree`)
+    return readTreeState(state)
   },
   async retryLearningTree(sessionId: number): Promise<LearningTreeState> {
-    const state = await request.post<any, StoredTreeState>(`/api/sessions/${sessionId}/learning-tree/retry`)
-    return { ...state, note: state.note ? readNote(state.note) : null }
+    const state = await request.post<unknown, Partial<StoredTreeState> | null>(`/api/sessions/${sessionId}/learning-tree/retry`)
+    return readTreeState(state)
   },
   nodeConversation(sessionId: number, nodeId: string) {
     return request.get<any, LearningNodeConversation>(`/api/sessions/${sessionId}/learning-tree/nodes/${encodeURIComponent(nodeId)}`)

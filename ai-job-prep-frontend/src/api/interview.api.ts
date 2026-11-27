@@ -16,6 +16,7 @@ export interface InterviewQuestionDTO {
 
 export interface InterviewSessionDTO {
   sessionId: string
+  skillId?: string
   resumeText: string
   totalQuestions: number
   currentQuestionIndex: number

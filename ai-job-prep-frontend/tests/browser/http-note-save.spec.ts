@@ -1,7 +1,8 @@
 import { test, expect } from '@playwright/test'
 
 test('HTTP learning tree opens original QA and sends a recommendation without manual note editing', async ({ page }) => {
-  const errors: string[] = [], sent: any[] = [], writes: string[] = []
+  const errors = new Set<string>()
+  const sent: any[] = [], writes: string[] = []
   let answered = false
   const question = '线程池是怎么工作的？', followup = '队列满了以后会怎样？'
   const source = [{ id: 1, sessionId: 10, role: 'user', content: question },
@@ -10,7 +11,9 @@ test('HTTP learning tree opens original QA and sends a recommendation without ma
     ? [{ id: 'queue', title: followup, body: '', sourceMessageIds: [3, 4], children: [] }] : [] }] })
   const note = () => ({ id: 5, version: answered ? 1 : 0, title: '线程池学习', confusion: '', content: `## ${question}`, status: 'PENDING',
     treeJson: JSON.stringify(tree()), sourceSessionId: 10, sourceSnapshot: JSON.stringify(source), updatedAt: '2026-11-17T10:00:00' })
-  page.on('pageerror', error => errors.push(error.message))
+  page.on('pageerror', error => errors.add(error.stack ?? error.message))
+  // The synthetic host forwards HTTP requests. Keep the dev server's HMR socket local to the fixture.
+  await page.routeWebSocket('ws://memoryai.test/**', () => {})
   // Exercise the same insecure HTTP environment as production, where randomUUID is unavailable.
   await page.route('http://memoryai.test/**', async route => {
     const url = new URL(route.request().url()), path = url.pathname
@@ -56,5 +59,5 @@ test('HTTP learning tree opens original QA and sends a recommendation without ma
   expect(writes).toEqual(['/api/learning-notes/5/open'])
   await page.reload()
   await expect(panel.locator('.tree-node')).toHaveCount(2)
-  expect(errors).toEqual([])
+  expect([...errors]).toEqual([])
 })

@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatBytes } from '@/utils/format'
 import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessageBox, ElMessage } from 'element-plus'
@@ -45,13 +46,6 @@ const healthLabel: Record<string, string> = {
   green: '健康',
   yellow: '警告',
   red: '异常',
-}
-
-function formatStorage(bytes: number): string {
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-  return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
 }
 
 function getEmbeddingInfo(source: Record<string, unknown> | undefined): { dim: number; dimLabel: string; preview: string; valid: boolean } | null {
@@ -254,7 +248,7 @@ watch([indexName, docsPage, docsSize], () => { void fetchDocs() }, { immediate: 
         {{ healthLabel[indexInfo.health] ?? indexInfo.health }}
       </el-tag>
       <span v-if="indexInfo" class="stats-text">
-        {{ indexInfo.docCount }} 文档 / {{ formatStorage(indexInfo.storageSizeBytes) }}
+        {{ indexInfo.docCount }} 文档 / {{ formatBytes(indexInfo.storageSizeBytes) }}
       </span>
       <div class="header-actions">
         <el-button @click="fetchDocs" :loading="docsLoading" size="small">

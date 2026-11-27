@@ -1,7 +1,24 @@
 import DOMPurify from 'dompurify'
 import { Marked } from 'marked'
 import katex from 'katex'
+import hljs from 'highlight.js/lib/core'
+import java from 'highlight.js/lib/languages/java'
+import javascript from 'highlight.js/lib/languages/javascript'
+import typescript from 'highlight.js/lib/languages/typescript'
+import python from 'highlight.js/lib/languages/python'
+import sql from 'highlight.js/lib/languages/sql'
+import bash from 'highlight.js/lib/languages/bash'
+import json from 'highlight.js/lib/languages/json'
+import xml from 'highlight.js/lib/languages/xml'
+import yaml from 'highlight.js/lib/languages/yaml'
+import go from 'highlight.js/lib/languages/go'
+import cpp from 'highlight.js/lib/languages/cpp'
+import css from 'highlight.js/lib/languages/css'
 import { createUuid } from './uuid'
+
+for (const [name, language] of Object.entries({ java, javascript, typescript, python, sql, bash, json, xml, yaml, go, cpp, css })) {
+  hljs.registerLanguage(name, language)
+}
 
 function readMath(source: string) {
   const opener = ['$$', '\\[', '\\(', '$'].find(value => source.startsWith(value))
@@ -23,10 +40,16 @@ function readMath(source: string) {
   }
 }
 
-/** All chat sources (user text, model output and restored history) are untrusted. */
-export function renderMarkdown(text: string): string {
-  const formulas = new Map<string, string>()
-  const markdown = new Marked({ extensions: [
+const markdown = new Marked({
+  renderer: {
+    code({ text, lang }) {
+      const language = lang?.trim().split(/\s+/, 1)[0]?.toLowerCase()
+      if (!language || !/^[a-z0-9_+-]+$/.test(language) || !hljs.getLanguage(language)) return false
+      const code = hljs.highlight(text.replace(/\n$/, '') + '\n', { language, ignoreIllegals: true }).value
+      return `<pre><code class="hljs language-${language}">${code}</code></pre>\n`
+    },
+  },
+  extensions: [
     {
       name: 'math', level: 'inline',
       start: source => source.search(/\$|\\[([]/),
@@ -35,12 +58,7 @@ export function renderMarkdown(text: string): string {
         if (math) return { type: 'math', ...math }
       },
       renderer(token) {
-        const placeholder = `<span data-math-placeholder="${createUuid()}"></span>`
-        formulas.set(placeholder, katex.renderToString(token.body, {
-          displayMode: token.display, throwOnError: false, trust: false, strict: 'ignore',
-          output: 'htmlAndMathml',
-        }))
-        return placeholder
+        return token.placeholder
       },
     },
     {
@@ -55,8 +73,25 @@ export function renderMarkdown(text: string): string {
         if (lineEnd) return { type: 'math', ...math, raw: indent + math.raw + lineEnd[0] }
       },
     },
-  ] })
-  const sanitized = DOMPurify.sanitize(markdown.parse(text, { async: false }), {
+  ],
+})
+
+/** All Markdown sources are untrusted. Formula placeholders belong to one parse. */
+export function renderMarkdown(text: string): string {
+  const formulas = new Map<string, string>()
+  const html = markdown.parse(text, {
+    async: false,
+    walkTokens(token) {
+      if (token.type !== 'math') return
+      const placeholder = `<span data-math-placeholder="${createUuid()}"></span>`
+      token.placeholder = placeholder
+      formulas.set(placeholder, katex.renderToString(token.body, {
+        displayMode: token.display, throwOnError: false, trust: false, strict: 'ignore',
+        output: 'htmlAndMathml',
+      }))
+    },
+  })
+  const sanitized = DOMPurify.sanitize(html, {
     USE_PROFILES: { html: true },
     FORBID_TAGS: ['style', 'form', 'input', 'button'],
     FORBID_ATTR: ['style'],

@@ -36,9 +36,10 @@ export default defineConfig({
     rollupOptions: {
       output: {
         manualChunks(id: string) {
-          if (id.includes('element-plus')) return 'element-plus'
-          if (id.includes('node_modules/vue')) return 'vendor'
-          if (id.includes('node_modules/marked') || id.includes('node_modules/highlight')) return 'markdown'
+          if (/\/node_modules\/(?:element-plus|@element-plus\/icons-vue)\//.test(id)) return 'element-plus'
+          if (/\/node_modules\/(?:vue|@vue\/[^/]+|vue-router|pinia)\//.test(id)) return 'vendor'
+          if (/\/node_modules\/katex\//.test(id)) return 'katex'
+          if (/\/node_modules\/(?:marked|highlight\.js|dompurify)\//.test(id)) return 'markdown'
         },
       },
     },

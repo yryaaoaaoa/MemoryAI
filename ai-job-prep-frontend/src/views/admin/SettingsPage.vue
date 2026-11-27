@@ -30,7 +30,6 @@ async function fetchConfig() {
     loaded.value = true
   } catch {
     loadError.value = true
-    ElMessage.error('加载配置失败')
   } finally {
     loading.value = false
   }
@@ -42,9 +41,8 @@ async function save() {
   try {
     await settingsApi.saveRetrievalConfig(config.value)
     ElMessage.success('配置已保存')
-  } catch {
-    ElMessage.error('保存失败')
-  } finally {
+  } catch { /* The request interceptor reports the error. */ }
+  finally {
     saving.value = false
   }
 }
@@ -54,9 +52,7 @@ async function reset() {
     await settingsApi.resetRetrievalConfig()
     await fetchConfig()
     ElMessage.success('已重置为默认配置')
-  } catch {
-    ElMessage.error('重置失败')
-  }
+  } catch { /* The request interceptor reports the error. */ }
 }
 
 onMounted(fetchConfig)
@@ -155,8 +151,6 @@ onMounted(fetchConfig)
 </template>
 
 <style scoped>
-.page { padding: 24px; }
-
 .page-hd {
   display: flex;
   justify-content: space-between;
@@ -225,7 +219,6 @@ onMounted(fetchConfig)
 }
 
 @media (max-width: 900px) {
-  .page { padding: 16px; }
   .card-grid { grid-template-columns: 1fr; }
   .grid-2col { grid-template-columns: 1fr; }
 }

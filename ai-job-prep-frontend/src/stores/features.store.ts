@@ -8,11 +8,24 @@ export const useFeaturesStore = defineStore('features', () => {
   let pending: Promise<void> | undefined
   function load() {
     if (loaded) return Promise.resolve()
-    if (!pending) pending = request.get<any, { ragEnabled: boolean }>('/api/features')
-      .then(data => { ragEnabled.value = data.ragEnabled === true; loaded = true })
-      .catch(() => { ragEnabled.value = false })
-      .finally(() => { pending = undefined })
+    if (pending) return pending
+    const loadRequest = request.get<any, { ragEnabled: boolean }>('/api/features')
+      .then(data => {
+        if (pending !== loadRequest) return
+        ragEnabled.value = data.ragEnabled === true
+        loaded = true
+      })
+      .catch(() => { /* The next navigation can retry. */ })
+      .finally(() => { if (pending === loadRequest) pending = undefined })
+    pending = loadRequest
     return pending
   }
-  return { ragEnabled, load }
+
+  function reset() {
+    ragEnabled.value = false
+    loaded = false
+    pending = undefined
+  }
+
+  return { ragEnabled, load, reset }
 })

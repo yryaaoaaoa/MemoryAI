@@ -22,9 +22,15 @@ function triggerShake() {
 }
 
 async function submit() {
-  if (!username.value.trim() || !password.value.trim()) {
+  const name = username.value.trim()
+  if (!name || !password.value.trim()) {
     triggerShake()
     ElMessage.warning('请填写用户名和密码')
+    return
+  }
+  if (mode.value === 'register' && (name.length < 2 || name.length > 50)) {
+    triggerShake()
+    ElMessage.warning('用户名须为 2–50 个字符')
     return
   }
   if (mode.value === 'register' && password.value.trim().length < 6) {
@@ -35,10 +41,10 @@ async function submit() {
   loading.value = true
   try {
     if (mode.value === 'login') {
-      await auth.login(username.value.trim(), password.value)
+      await auth.login(name, password.value)
       ElMessage.success('登录成功')
     } else {
-      await auth.register(username.value.trim(), password.value)
+      await auth.register(name, password.value)
       ElMessage.success('注册成功')
     }
   } catch {
@@ -55,12 +61,6 @@ async function submit() {
     <!-- Ambient Background -->
     <div class="bg-scene">
       <div class="bg-grid" />
-      <div class="bg-orbs">
-        <div class="bg-orb" />
-        <div class="bg-orb" />
-        <div class="bg-orb" />
-      </div>
-      <div class="bg-noise" />
     </div>
 
     <!-- Floating Particles -->
@@ -148,7 +148,13 @@ async function submit() {
 }
 
 /* ====== Background Layers ====== */
-.bg-scene { position: fixed; inset: 0; pointer-events: none; z-index: 0; }
+.bg-scene {
+  position: fixed; inset: 0; pointer-events: none; z-index: 0;
+  background:
+    radial-gradient(ellipse at 10% 5%, rgba(56,189,248,0.12), transparent 52%),
+    radial-gradient(ellipse at 95% 90%, rgba(2,132,199,0.10), transparent 46%),
+    radial-gradient(ellipse at 65% 45%, rgba(56,189,248,0.05), transparent 36%);
+}
 
 .bg-grid {
   position: absolute; inset: 0;
@@ -156,42 +162,6 @@ async function submit() {
     linear-gradient(rgba(255,255,255,0.015) 1px, transparent 1px),
     linear-gradient(90deg, rgba(255,255,255,0.015) 1px, transparent 1px);
   background-size: 64px 64px;
-}
-
-.bg-orbs { position: absolute; inset: 0; }
-.bg-orb {
-  position: absolute; border-radius: 50%; filter: blur(120px); opacity: 0.35;
-  animation: orbDrift 18s ease-in-out infinite;
-}
-.bg-orb:nth-child(1) {
-  width: 620px; height: 620px;
-  background: radial-gradient(circle, rgba(56,189,248,0.25), transparent 70%);
-  top: -15%; left: -10%;
-}
-.bg-orb:nth-child(2) {
-  width: 480px; height: 480px;
-  background: radial-gradient(circle, rgba(2,132,199,0.2), transparent 70%);
-  bottom: -20%; right: -12%;
-  animation-delay: -6s;
-}
-.bg-orb:nth-child(3) {
-  width: 340px; height: 340px;
-  background: radial-gradient(circle, rgba(56,189,248,0.12), transparent 70%);
-  top: 40%; left: 55%;
-  animation-delay: -12s;
-}
-
-@keyframes orbDrift {
-  0%, 100% { transform: translate(0, 0) scale(1); }
-  25% { transform: translate(60px, -40px) scale(1.08); }
-  50% { transform: translate(-30px, 50px) scale(0.95); }
-  75% { transform: translate(-50px, -30px) scale(1.05); }
-}
-
-.bg-noise {
-  position: absolute; inset: 0; opacity: 0.03;
-  background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 256 256' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='4' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-  background-size: 256px 256px;
 }
 
 /* ====== Floating Particles ====== */

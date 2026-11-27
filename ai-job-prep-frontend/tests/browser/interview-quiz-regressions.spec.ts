@@ -82,6 +82,79 @@ async function answerQuiz(page: Page, count = 2, answer = 'A') {
   }
 }
 
+test('quiz sorts variable options, supports keyboard answers and renders Markdown safely', async ({ page }) => {
+  const quiz = [
+    { ...questions[0], question: '**线程池**使用哪条语句？\n\n```java\nreturn executor;\n```', options: { B: '第二项', A: '第一项' }, explanation: '**原因**是复用线程。' },
+    { ...questions[1], options: { E: '第五项', C: '第三项', A: '第一项', D: '第四项', B: '第二项' }, answer: 'E' },
+  ]
+  const requests = await mockApi(page, async (entry, route) => {
+    if (entry.path === '/api/quiz/generate') await respond(route, quiz)
+    else if (entry.path === '/api/quiz/submit') await respond(route, grade)
+    else if (entry.path === '/api/quiz/records') await respond(route, { records: [{ id: 3,
+      questionText: '**FIFO** 的出队顺序是什么？\n\n请参考下面的语句。\n\n```java\nqueue.remove();\n```',
+      options: quiz[0].options, userAnswer: 'B', correctAnswer: 'A', explanation: '**历史解析**<button>伪造按钮</button>' }], total: 1, totalPages: 1 })
+    else return false
+    return true
+  })
+  await page.goto('/quiz')
+  await page.getByText('回归知识库', { exact: true }).click()
+  await page.getByRole('button', { name: /开始刷题/ }).click()
+  await expect(page.locator('.q-text strong')).toHaveText('线程池')
+  await expect(page.locator('.q-text .hljs-keyword')).toHaveText('return')
+  await expect(page.locator('.q-opt-lbl')).toHaveText(['A', 'B'])
+  await page.locator('.q-opt').first().focus()
+  await page.keyboard.press('ArrowRight')
+  await page.keyboard.press('B')
+  await expect(page.locator('.q-opt[aria-pressed="true"]')).toHaveCount(0)
+  await page.locator('.q-opt').first().blur()
+  await page.keyboard.press('B')
+  await expect(page.locator('.q-opt[aria-pressed="true"] .q-opt-lbl')).toHaveText('B')
+  await page.keyboard.press('ArrowRight')
+  await expect(page.locator('.q-opt-lbl')).toHaveText(['A', 'B', 'C', 'D', 'E'])
+  await page.keyboard.press('5')
+  await expect(page.locator('.q-opt[aria-pressed="true"] .q-opt-lbl')).toHaveText('E')
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.locator('.q-opt[aria-pressed="true"] .q-opt-lbl')).toHaveText('B')
+  await page.getByRole('button', { name: '交卷', exact: true }).click()
+  await expect(page.locator('.rev-q strong')).toHaveText('线程池')
+  await expect(page.locator('.rev-exp strong')).toHaveText('原因')
+  expect(requests.filter(r => r.path === '/api/quiz/submit').map(r => r.body.userAnswer)).toEqual(['B', 'E'])
+  await page.getByRole('button', { name: '记录', exact: true }).click()
+  const record = page.locator('.hl-item')
+  const question = record.locator('.hl-question')
+  await expect(question.locator('strong')).toHaveText('FIFO')
+  await expect(question).toContainText('FIFO 的出队顺序是什么？')
+  await expect(question).toHaveCSS('-webkit-line-clamp', '2')
+  const collapsedHeight = await question.evaluate(element => element.clientHeight)
+  await record.click()
+  await expect(record).toHaveAttribute('aria-expanded', 'true')
+  await expect(question.locator('pre code')).toHaveText('queue.remove();')
+  await expect.poll(() => question.evaluate(element => element.clientHeight)).toBeGreaterThan(collapsedHeight)
+  await expect(page.locator('.hl-explanation .quiz-markdown strong')).toHaveText('历史解析')
+  await expect(page.locator('.hl-explanation button')).toHaveCount(0)
+})
+
+test('one quiz submission groups identical 503 messages and locks keyboard answers', async ({ page }) => {
+  const requests = await mockApi(page, async (entry, route) => {
+    if (entry.path === '/api/quiz/generate') await respond(route, questions)
+    else if (entry.path === '/api/quiz/submit') await respond(route, null, 503)
+    else return false
+    return true
+  })
+  await answerQuiz(page)
+  await page.getByRole('button', { name: '交卷', exact: true }).click()
+  await expect(page.getByRole('button', { name: '重试未保存题目' })).toBeEnabled()
+  expect(requests.filter(r => r.path === '/api/quiz/submit')).toHaveLength(2)
+  const toast = page.locator('.el-message--error')
+  await expect(toast).toHaveCount(1)
+  await expect(toast.locator('.el-message__content')).toHaveText('模拟保存失败')
+  await expect(toast.locator('.el-badge__content')).toHaveText('2')
+  await page.keyboard.press('B')
+  await page.keyboard.press('ArrowLeft')
+  await expect(page.locator('.q-text')).toHaveText('回归题102')
+  await expect(page.locator('.q-opt[aria-pressed="true"] .q-opt-lbl')).toHaveText('A')
+})
+
 test('slow quiz submission locks double clicks and preserves one POST per question', async ({ page }) => {
   const submitted: number[] = []
   let release!: () => void
@@ -119,6 +192,7 @@ test('partial explicit failure stays unsaved and retries only the failed questio
   await answerQuiz(page)
   await page.getByRole('button', { name: '交卷', exact: true }).click()
   await expect(page.locator('.submission-error')).toContainText('第 2 题：保存失败')
+  await expect(page.locator('.el-message')).toHaveText(['模拟保存失败'])
   await expect(page.locator('.res-wrap')).toHaveCount(0)
   await page.getByRole('button', { name: '重试未保存题目' }).click()
   await expect(page.locator('.res-wrap')).toBeVisible()
@@ -133,6 +207,7 @@ test('a question without a persisted ID never becomes a saved result', async ({ 
   await answerQuiz(page, 1)
   await page.getByRole('button', { name: '交卷', exact: true }).click()
   await expect(page.locator('.submission-error')).toContainText('题目缺少保存标识')
+  await expect(page.locator('.el-message')).toHaveCount(0)
   await expect(page.locator('.res-wrap')).toHaveCount(0)
   expect(requests.filter(r => r.path === '/api/quiz/submit')).toHaveLength(0)
 })
@@ -332,6 +407,82 @@ test('draft save calls PUT, keeps text on failure, and supports retry', async ({
   expect(saves).toEqual([{ questionIndex: 0, answer: '应保存的草稿' }, { questionIndex: 0, answer: '应保存的草稿' }])
 })
 
+test('unsaved interview answers guard navigation and unload until saved', async ({ page }) => {
+  await openInterview(page, async (entry, route) => {
+    if (!entry.path.endsWith('/answers') || entry.method !== 'PUT') return false
+    await respond(route, null)
+    return true
+  })
+  const draft = page.getByRole('textbox', { name: '面试回答' })
+  const quizLink = page.getByRole('link', { name: '刷题', exact: true })
+  const dialog = page.locator('.el-message-box')
+  const unloadBlocked = () => page.evaluate(() => !window.dispatchEvent(new Event('beforeunload', { cancelable: true })))
+  expect(await unloadBlocked()).toBe(false)
+  await draft.fill('这份回答还没有暂存')
+  expect(await unloadBlocked()).toBe(true)
+  await quizLink.click()
+  await expect(dialog).toContainText('当前回答有未保存的改动')
+  await dialog.getByRole('button', { name: '继续答题' }).click()
+  await expect(page).toHaveURL(/\/interview$/)
+  await expect(draft).toHaveValue('这份回答还没有暂存')
+  await page.getByRole('button', { name: '暂存', exact: true }).click()
+  await expect(page.getByText('答案已暂存', { exact: true })).toBeVisible()
+  expect(await unloadBlocked()).toBe(false)
+  await quizLink.click()
+  await expect(page).toHaveURL(/\/quiz$/)
+
+  await page.getByRole('link', { name: '模拟面试', exact: true }).click()
+  await page.getByRole('button', { name: '继续', exact: true }).click()
+  await draft.fill('确认放弃的改动')
+  await quizLink.click()
+  await dialog.getByRole('button', { name: '离开', exact: true }).click()
+  await expect(page).toHaveURL(/\/quiz$/)
+  expect(await unloadBlocked()).toBe(false)
+})
+
+test('sidebar logout asks about an unsaved interview answer before sending the request', async ({ page }) => {
+  const { requests } = await openInterview(page, async (entry, route) => {
+    if (entry.path !== '/api/auth/logout') return false
+    await respond(route, null)
+    return true
+  })
+  const draft = page.getByRole('textbox', { name: '面试回答' })
+  const logout = page.locator('aside').getByRole('button', { name: '退出', exact: true })
+  const dialog = page.locator('.el-message-box')
+  const logoutRequests = () => requests.filter(entry => entry.path === '/api/auth/logout')
+
+  await draft.fill('退出前尚未暂存的回答')
+  await logout.click()
+  await expect(dialog).toContainText('当前回答有未保存的改动')
+  expect(logoutRequests()).toHaveLength(0)
+  await dialog.getByRole('button', { name: '继续答题' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(page).toHaveURL(/\/interview$/)
+  await expect(draft).toHaveValue('退出前尚未暂存的回答')
+  await expect(page.locator('.sb-user-name')).toHaveText('frontend-fixture')
+  expect(logoutRequests()).toHaveLength(0)
+
+  await logout.click()
+  await expect(dialog).toBeVisible()
+  await dialog.getByRole('button', { name: '离开', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  await expect(page.getByLabel('用户名', { exact: true })).toBeVisible()
+  expect(logoutRequests()).toHaveLength(1)
+})
+
+test('an expired interview session redirects to login with an unsaved answer', async ({ page }) => {
+  const { requests } = await openInterview(page, async (entry, route) => {
+    if (!entry.path.endsWith('/answers') || entry.method !== 'PUT') return false
+    await respond(route, null, 401)
+    return true
+  })
+  await page.getByRole('textbox', { name: '面试回答' }).fill('会话过期时的草稿')
+  await page.getByRole('button', { name: '暂存', exact: true }).click()
+  await expect(page).toHaveURL(/\/login$/)
+  await expect(page.locator('.el-message-box')).toHaveCount(0)
+  expect(requests.some(entry => entry.path === '/api/auth/logout')).toBe(false)
+})
+
 test('early completion waits for draft persistence before calling complete', async ({ page }) => {
   const order: string[] = []
   let release!: () => void
@@ -384,4 +535,138 @@ test('completed sessions open the report, poll until ready, and never reopen the
   await expect(page.getByText('报告已完成')).toBeVisible({ timeout: 10000 })
   await expect(page.locator('.ans-ta')).toHaveCount(0)
   expect(requests.some(r => r.path === '/api/interview/sessions/mock-interview')).toBe(false)
+  await page.getByRole('button', { name: '新面试', exact: true }).click()
+  await expect(page.getByRole('heading', { name: '创建模拟面试' })).toBeVisible()
+  await expect(page).toHaveURL(/\/interview$/)
+  await page.reload()
+  await expect(page.getByRole('heading', { name: '模拟面试' })).toBeVisible()
+})
+
+test('interview directions display names for listed, resumed, and newly created sessions', async ({ page }) => {
+  await mockApi(page, async (entry, route) => {
+    if (entry.path === '/api/interview/skills') {
+      await respond(route, [{ id: 'web', name: '前端开发' }, { id: 'data', name: '数据工程' }])
+    } else if (entry.path === '/api/interview/sessions' && entry.method === 'GET') {
+      await respond(route, [
+        { sessionId: 'from-list', skillId: 'web', status: 'IN_PROGRESS' },
+        { sessionId: 'from-detail', skillId: 'custom-skill', status: 'IN_PROGRESS' },
+        { sessionId: 'custom-jd', skillId: 'custom', status: 'IN_PROGRESS' },
+      ])
+    } else if (entry.path === '/api/interview/sessions/from-list') {
+      await respond(route, { ...interviewFixture(), sessionId: 'from-list' })
+    } else if (entry.path === '/api/interview/sessions/from-detail') {
+      await respond(route, { ...interviewFixture(), sessionId: 'from-detail', skillId: 'data' })
+    } else if (entry.path === '/api/interview/sessions/custom-jd') {
+      await respond(route, { ...interviewFixture(), sessionId: 'custom-jd' })
+    } else if (entry.path === '/api/interview/sessions' && entry.method === 'POST') {
+      expect(entry.body.skillId).toBe('data')
+      await respond(route, { ...interviewFixture(), sessionId: 'new-interview' })
+    } else return false
+    return true
+  })
+  await page.goto('/interview')
+  await expect(page.locator('.sc-title')).toHaveText(['前端开发', 'custom-skill', '自定义面试'])
+  await page.getByRole('button', { name: /前端开发/ }).click()
+  await expect(page.locator('.pg-sub')).toHaveText('前端开发')
+  await page.locator('.ph').getByRole('button', { name: '退出', exact: true }).click()
+  await page.getByRole('button', { name: /custom-skill/ }).click()
+  await expect(page.locator('.pg-sub')).toHaveText('数据工程')
+  await page.locator('.ph').getByRole('button', { name: '退出', exact: true }).click()
+  await page.getByRole('button', { name: /自定义面试/ }).click()
+  await expect(page.locator('.pg-sub')).toHaveText('自定义面试')
+  await page.locator('.ph').getByRole('button', { name: '退出', exact: true }).click()
+  await page.getByRole('button', { name: '＋ 新面试', exact: true }).click()
+  await page.getByRole('button', { name: '数据工程', exact: true }).click()
+  await page.getByRole('button', { name: /开始面试/ }).click()
+  await expect(page.locator('.pg-sub')).toHaveText('数据工程')
+})
+
+test('a reused interview keeps its original direction while the server list refreshes', async ({ page }) => {
+  const session = { ...interviewFixture(), sessionId: 'reused-interview' }
+  const submittedSkills: string[] = []
+  let listReads = 0
+  const pendingLists: Route[] = []
+  await mockApi(page, async (entry, route) => {
+    if (entry.path === '/api/interview/skills') {
+      await respond(route, [
+        { id: 'web', name: '前端开发' }, { id: 'java-backend', name: 'Java 后端' },
+        { id: 'web-platform', name: '前端工程' },
+      ])
+    } else if (entry.path === '/api/resume/list') {
+      await respond(route, [{ id: '7', fileName: '前端简历.md', status: 'READY' }])
+    } else if (entry.path === '/api/interview/sessions' && entry.method === 'GET') {
+      listReads++
+      pendingLists.push(route)
+    } else if (entry.path === '/api/interview/sessions' && entry.method === 'POST') {
+      expect(entry.body.resumeId).toBe(7)
+      submittedSkills.push(entry.body.skillId)
+      await respond(route, session)
+    } else return false
+    return true
+  })
+
+  await page.goto('/interview')
+  await page.getByRole('button', { name: '＋ 新面试', exact: true }).click()
+  await page.getByRole('button', { name: '前端开发', exact: true }).click()
+  await page.getByRole('button', { name: '前端简历.md', exact: true }).click()
+  await page.getByRole('button', { name: /开始面试/ }).click()
+  await expect(page.getByRole('textbox', { name: '面试回答' })).toBeVisible()
+  await expect(page.locator('.pg-sub')).toHaveText('')
+  await expect.poll(() => listReads).toBe(2)
+  await respond(pendingLists[1]!, [{ sessionId: session.sessionId, skillId: 'web', status: session.status }])
+  await expect(page.locator('.pg-sub')).toHaveText('前端开发')
+
+  await page.locator('.ph').getByRole('button', { name: '退出', exact: true }).click()
+  await page.getByRole('button', { name: '＋ 新面试', exact: true }).click()
+  await page.getByRole('button', { name: 'Java 后端', exact: true }).click()
+  await page.getByRole('button', { name: /开始面试/ }).click()
+  await expect(page.locator('.pg-sub')).toHaveText('前端开发')
+  expect(submittedSkills).toEqual(['web', 'java-backend'])
+
+  await expect.poll(() => listReads).toBe(3)
+  await respond(pendingLists[2]!, [{ sessionId: session.sessionId, skillId: 'web-platform', status: session.status }])
+  await expect(page.locator('.pg-sub')).toHaveText('前端工程')
+  await respond(pendingLists[0]!, [])
+  await expect(page.getByRole('textbox', { name: '面试回答' })).toBeVisible()
+})
+
+test('a pending interview report stops after 60 requests and retry can load the report', async ({ page }) => {
+  await page.clock.install()
+  const url = '**/api/interview/sessions/stuck/report'
+  let reads = 0
+  let ready = false
+  await mockApi(page, async (entry, route) => {
+    if (entry.path !== '/api/interview/sessions/stuck/report') return false
+    reads++
+    await respond(route, ready
+      ? { sessionId: 'stuck', totalQuestions: 3, overallScore: 80, categoryScores: [], questionDetails: [],
+        strengths: [], improvements: [], referenceAnswers: [], overallFeedback: '评估已完成' }
+      : { ready: false, status: 'PROCESSING' })
+    return true
+  })
+  await page.goto('/interview/report/stuck')
+  const polling = page.getByText('评估进行中，自动刷新中...')
+  for (let attempt = 1; attempt < 60; attempt++) {
+    await expect(polling).toBeVisible()
+    const response = page.waitForResponse(url)
+    await page.clock.fastForward(3000)
+    await response
+  }
+  await expect(page.getByText('等待评估超时，请稍后重试加载。')).toBeVisible()
+  await page.clock.fastForward(6000)
+  expect(reads).toBe(60)
+  ready = true
+  await page.getByRole('button', { name: '重试加载', exact: true }).click()
+  await expect(page.getByText('评估已完成', { exact: true })).toBeVisible()
+  expect(reads).toBe(61)
+})
+
+test('quiz knowledge-base load shows the API error once', async ({ page }) => {
+  await mockApi(page, async (entry, route) => {
+    if (entry.path !== '/api/knowledge-bases') return false
+    await route.fulfill({ status: 503, json: { message: '知识库服务暂不可用' } })
+    return true
+  })
+  await page.goto('/quiz')
+  await expect(page.locator('.el-message')).toHaveText('知识库服务暂不可用')
 })

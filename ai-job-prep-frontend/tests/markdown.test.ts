@@ -10,7 +10,26 @@ test('renders useful markdown and preserves Chinese text and code', () => {
   const html = renderMarkdown('## 说明\n\n**正文**\n\n```html\n<img onerror="alert(1)">\n```')
   assert.match(html, /<h2>说明<\/h2>/)
   assert.match(html, /<strong>正文<\/strong>/)
-  assert.match(html, /&lt;img/)
+  assert.equal(new JSDOM(html).window.document.querySelector('pre code')?.textContent?.trimEnd(), '<img onerror="alert(1)">')
+})
+
+test('highlights registered languages and keeps unknown fences as escaped text', () => {
+  const source = '```java\npublic class Example {}\n```\n\n```unregistered\n<img src=x onerror="alert(1)">\n```'
+  const doc = new JSDOM(renderMarkdown(source)).window.document
+  assert.equal(doc.querySelector('pre code.language-java .hljs-keyword')?.textContent, 'public')
+  assert.equal(doc.querySelector('pre code.language-java')?.textContent, 'public class Example {}\n')
+  assert.equal(doc.querySelector('pre code.language-unregistered')?.textContent, '<img src=x onerror="alert(1)">\n')
+  assert.equal(doc.querySelector('.language-unregistered .hljs-keyword, img, [onerror]'), null)
+})
+
+test('a later parse cannot resolve a placeholder from an earlier parse', t => {
+  t.mock.method(crypto, 'getRandomValues', (bytes: Uint8Array) => bytes.fill(0))
+  assert.match(renderMarkdown('$x^2$'), /class="katex"/)
+  const oldPlaceholder = '<span data-math-placeholder="00000000-0000-4000-8000-000000000000"></span>'
+  const doc = new JSDOM(renderMarkdown(oldPlaceholder + '<button>伪造按钮</button><span style="color:red">正文</span>')).window.document
+  assert.equal(doc.querySelector('.katex, button, [style]'), null)
+  assert.ok(doc.querySelector('[data-math-placeholder]'))
+  assert.match(renderMarkdown('$y^3$'), /<annotation[^>]*>y\^3<\/annotation>/)
 })
 
 for (const payload of [

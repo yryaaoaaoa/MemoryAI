@@ -1,28 +1,22 @@
 <script setup lang="ts">
-import { ref, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
-import { useRoute, useRouter } from 'vue-router'
+import { ref, reactive, computed, nextTick, onMounted, onBeforeUnmount, watch } from 'vue'
+import { isNavigationFailure, NavigationFailureType, onBeforeRouteLeave, useRoute, useRouter, type RouteLocationNormalized } from 'vue-router'
+import ChatMessageItem, { type ChatMessage, type ToolCallEntry, responseStatus } from '@/components/chat/ChatMessageItem.vue'
+import ResumeSidebar from '@/components/chat/ResumeSidebar.vue'
+import SessionListDialog from '@/components/chat/SessionListDialog.vue'
+import SourceReviewPanel from '@/components/chat/SourceReviewPanel.vue'
 import LearningTreePanel from '@/components/notes/LearningTreePanel.vue'
 import { notesApi, type LearningNote, type LearningTreeState, type LearningNodeConversation } from '@/api/learning-notes.api'
 import { flattenNodes, readTree, type KnowledgeNode } from '@/utils/knowledge-tree'
 import { useFeaturesStore } from '@/stores/features.store'
 import { useAuthStore } from '@/stores/auth.store'
-import { ElMessage } from 'element-plus'
-import { renderMarkdown } from '@/utils/markdown'
-import { ragApi, type Reference } from '@/api/rag.api'
+import { ElMessage, ElMessageBox } from 'element-plus'
+import 'katex/dist/katex.min.css'
+import '@/styles/math.css'
+import { ragApi, type ChatMessageDTO, type ChatSessionDTO } from '@/api/rag.api'
 import { resumeApi, type Resume } from '@/api/resume.api'
 import { connectSSE } from '@/api/sse'
 import type { ToolCall } from '@/types'
-
-interface ToolCallEntry { name: string; status: string; result?: unknown }
-interface ChatMessage {
-  id?: number
-  role: string
-  content: string
-  references?: Reference[]
-  toolCalls?: ToolCallEntry[]
-  status?: string
-  error?: string
-}
 
 const route = useRoute()
 const router = useRouter()
@@ -42,7 +36,7 @@ const selectedNode = ref<KnowledgeNode | null>(null)
 const nodeReview = ref<LearningNodeConversation | null>(null)
 const nodeReviewLoading = ref(false)
 const nodeReviewError = ref('')
-const reviewArea = ref<HTMLDivElement>()
+const reviewPanel = ref<InstanceType<typeof SourceReviewPanel>>()
 const suggestions = ref<string[]>([])
 const suggestionsLoading = ref(false)
 const suggestionsError = ref('')
@@ -62,13 +56,22 @@ const messages = ref<ChatMessage[]>([])
 const showHot = ref(true)
 const loading = ref(false)
 const chatArea = ref<HTMLDivElement>()
+let nextMessageId = 0
+let scrollFrame: number | undefined
+let followChat = true
+let lastScrollTop = 0
 const sessionId = ref<number | undefined>(undefined)
 const sessionLoading = ref(true)
 const sessionError = ref('')
 let sessionVersion = 0
+let disposed = false
+let leaving = false
 const resumeSaving = ref(false)
 const showingSessions = ref(false)
-const sessions = ref<{ id: number; title: string; updatedAt: string }[]>([])
+const sessions = ref<ChatSessionDTO[]>([])
+const deletedSessionIds = new Set<number>()
+const deletingSession = ref(false)
+let pendingDeletion: { id: number; request: Promise<void> } | undefined
 const abortCtrl = ref<AbortController | null>(null)
 const lastUsage = ref<{ prompt: number; completion: number; total: number } | null>(null)
 
@@ -148,10 +151,7 @@ async function selectTreeNode(node: KnowledgeNode | null) {
     if (requestVersion === nodeRequestVersion) {
       nodeReviewLoading.value = false
       await nextTick()
-      if (requestVersion === nodeRequestVersion) {
-        reviewArea.value?.scrollTo({ top: 0 })
-        reviewArea.value?.scrollIntoView({ block: 'nearest' })
-      }
+      if (requestVersion === nodeRequestVersion) reviewPanel.value?.scrollToStart()
     }
   }
 }
@@ -173,8 +173,7 @@ async function openHistoricalNote() {
   nodeReviewError.value = ''
   historyNote.value = linkedNote.value
   await nextTick()
-  reviewArea.value?.scrollTo({ top: 0 })
-  reviewArea.value?.scrollIntoView({ block: 'nearest' })
+  reviewPanel.value?.scrollToStart()
 }
 
 function stopTreePolling() {
@@ -184,7 +183,7 @@ function stopTreePolling() {
 }
 
 async function refreshLearningTree(expectedMessageId?: number) {
-  if (!sessionId.value) return
+  if (!sessionId.value || deletedSessionIds.has(sessionId.value)) return
   stopTreePolling()
   const requestVersion = treeRequestVersion
   const version = sessionVersion
@@ -291,33 +290,93 @@ onMounted(async () => {
 })
 
 async function loadSessions() {
-  try { sessions.value = await ragApi.listSessions() } catch { /* ok */ }
+  try {
+    const all = await ragApi.listSessions()
+    sessions.value = all.filter(session => !deletedSessionIds.has(session.id))
+  } catch { /* ok */ }
   showingSessions.value = true
 }
 
+async function deleteSession(id: number) {
+  if (disposed || leaving || deletingSession.value) return
+  const storageKey = sessionStorageKey()
+  const version = sessionVersion
+  deletingSession.value = true
+  try {
+    await ElMessageBox.confirm('确定删除此会话？删除后无法恢复。', '删除会话', {
+      confirmButtonText: '删除', cancelButtonText: '取消', type: 'warning',
+    })
+    if (disposed || leaving || version !== sessionVersion) return
+    const request = ragApi.deleteSession(id)
+    pendingDeletion = { id, request }
+    await request
+    if (localStorage.getItem(storageKey) === String(id)) localStorage.removeItem(storageKey)
+    if (disposed) return
+    sessions.value = sessions.value.filter(session => session.id !== id)
+    deletedSessionIds.add(id)
+    if (leaving || version !== sessionVersion || sessionId.value !== id) return
+    await replaceDeletedSession(id)
+  } catch { /* Cancellation leaves the list intact. Request failures are reported by the interceptor. */ }
+  finally {
+    pendingDeletion = undefined
+    if (!disposed) deletingSession.value = false
+  }
+}
+
+async function replaceDeletedSession(id: number) {
+  const nextSession = sessions.value[0]
+  const replacement = nextSession ? switchSession(nextSession.id) : newSession(false)
+  // Both replacement paths start a new session change before their first await.
+  const version = sessionVersion
+  await replacement
+  if (disposed || leaving || version !== sessionVersion) return
+  if (!nextSession && !sessionId.value && String(route.query.sessionId) === String(id)) {
+    await router.replace({ path: '/ask' })
+  }
+}
+
 async function switchSession(id: number) {
+  if (disposed || leaving) return
   const version = beginSessionChange()
   sessionId.value = id; localStorage.setItem(sessionStorageKey(), String(id)); showingSessions.value = false
   try {
+    const linkedSessionId = route.query.sessionId
+    if (linkedSessionId != null && String(linkedSessionId) !== String(id)) {
+      await router.replace({ path: '/ask', query: { sessionId: id } })
+      if (disposed || version !== sessionVersion) return
+    }
     const [msgs, all] = await Promise.all([ragApi.getMessages(id), ragApi.listSessions()])
-    if (version !== sessionVersion) return
+    if (disposed || version !== sessionVersion) return
     messages.value = displayMessages(msgs)
     showHot.value = messages.value.length === 0
-    const session = all.find((s: any) => s.id === id)
+    const session = all.find(s => s.id === id)
     sessionResumeId.value = session?.resumeId ?? null
     void refreshLearningTree()
-    if (version === sessionVersion) {
-      if (String(route.query.sessionId) !== String(id)) await router.replace({ path: '/ask', query: { sessionId: id } })
-      await focusSourceMessage()
+    if (route.query.sessionId == null) {
+      const { messageId } = route.query
+      const belongsToSession = typeof messageId === 'string'
+        && messages.value.some(message => String(message.id) === messageId)
+      await router.replace({ path: '/ask', query: belongsToSession ? { sessionId: id, messageId } : { sessionId: id } })
+      if (disposed || version !== sessionVersion) return
     }
+    sessionLoading.value = false
+    await focusSourceMessage()
+    if (disposed || version !== sessionVersion) return
   } catch {
-    if (version === sessionVersion) sessionError.value = '无法加载会话，请重试或新建对话。'
+    if (disposed || version !== sessionVersion) return
+    sessionError.value = '无法加载会话，请重试或新建对话。'
+    if (route.query.sessionId == null) {
+      await router.replace({ path: '/ask', query: { sessionId: id } })
+      if (disposed || version !== sessionVersion) return
+    }
   } finally {
-    if (version === sessionVersion) sessionLoading.value = false
+    if (!disposed && version === sessionVersion) sessionLoading.value = false
   }
 }
 
 function beginSessionChange() {
+  followChat = true
+  lastScrollTop = 0
   stopStreaming()
   stopTreePolling()
   expectedTreeMessageId = undefined
@@ -347,20 +406,23 @@ function beginSessionChange() {
 }
 
 async function newSession(notify = true) {
+  if (disposed || leaving) return
   const version = beginSessionChange()
+  showingSessions.value = false
   sessionId.value = undefined
   try {
     const id = await ragApi.createSession()
-    if (version !== sessionVersion) return
+    if (disposed || version !== sessionVersion) return
     sessionId.value = id
     localStorage.setItem(sessionStorageKey(), String(sessionId.value))
     showHot.value = true
     await router.replace({ path: '/ask', query: { sessionId: id } })
+    if (disposed || version !== sessionVersion) return
     if (notify) ElMessage.success('新会话已创建')
   } catch {
-    if (version === sessionVersion) sessionError.value = '无法创建会话，请重试。'
+    if (!disposed && version === sessionVersion) sessionError.value = '无法创建会话，请重试。'
   } finally {
-    if (version === sessionVersion) sessionLoading.value = false
+    if (!disposed && version === sessionVersion) sessionLoading.value = false
   }
 }
 
@@ -372,20 +434,21 @@ async function send(suggested?: { question: string; node: Pick<KnowledgeNode, 'i
   const id = sessionId.value
   const organizeNotes = automaticNotes.value
   const noteNodeId = suggested?.node.id ?? discussionNode.value?.id
+  followChat = true
   returnToChat()
   ++chatRevision
   clearSuggestions()
   discussionNode.value = null
   showHot.value = false
-  messages.value.push({ role: 'user', content: text })
+  messages.value.push({ clientId: ++nextMessageId, role: 'user', content: text })
   inputText.value = ''
   loading.value = true
   scrollToBottom()
 
   let timeoutId: ReturnType<typeof setTimeout> | undefined
-  const tcLog: ToolCallEntry[] = []
-  messages.value.push({ role: 'assistant', content: '', toolCalls: tcLog })
-  const assistantMessage = messages.value[messages.value.length - 1]!
+  const tcLog = reactive<ToolCallEntry[]>([])
+  const assistantMessage = reactive<ChatMessage>({ clientId: ++nextMessageId, role: 'assistant', content: '', toolCalls: tcLog })
+  messages.value.push(assistantMessage)
   const controller = new AbortController()
   abortCtrl.value = controller
   try {
@@ -402,13 +465,11 @@ async function send(suggested?: { question: string; node: Pick<KnowledgeNode, 'i
         },
         onToolCall(tc: ToolCall) {
           tcLog.push({ name: tc.toolName, status: 'running' })
-          assistantMessage.toolCalls = [...tcLog]
           scrollToBottom()
         },
         onToolResult(toolName: string, result: unknown) {
           const entry = tcLog.find(e => e.name === toolName && e.status === 'running')
           if (entry) { entry.status = 'completed'; entry.result = result }
-          assistantMessage.toolCalls = [...tcLog]
           scrollToBottom()
         },
         onUsage(promptTokens, completionTokens, totalTokens) {
@@ -450,15 +511,16 @@ async function send(suggested?: { question: string; node: Pick<KnowledgeNode, 'i
       },
       controller.signal,
     )
-  } catch (e: any) {
+  } catch (e) {
     clearTimeout(timeoutId)
-    if (e?.name === 'AbortError') {
+    if (e instanceof Error && e.name === 'AbortError') {
       assistantMessage.status = 'stopped'
       if (!assistantMessage.content) assistantMessage.content = '已停止生成'
       for (const tool of tcLog) if (tool.status === 'running') tool.status = 'stopped'
       return
     }
-    const em = e?.message || ''; let err = em.includes('timeout') ? '请求超时' : em.includes('Network') ? '网络异常' : '请求失败：' + em
+    const message = e instanceof Error ? e.message : ''
+    const err = message.includes('timeout') ? '请求超时' : message.includes('Network') ? '网络异常' : '请求失败：' + message
     if (abortCtrl.value === controller) ElMessage.error(err)
     assistantMessage.status = 'failed'
     assistantMessage.error = err
@@ -487,22 +549,92 @@ function stopStreaming() {
   loading.value = false
 }
 
-onBeforeUnmount(() => { ++sessionVersion; ++nodeRequestVersion; clearSuggestions(); stopStreaming(); stopTreePolling() })
+onBeforeRouteLeave(() => {
+  leaving = true
+  ++sessionVersion
+})
 
-async function scrollToBottom() { await nextTick(); const el = chatArea.value; if (el) el.scrollTop = el.scrollHeight }
-const md = renderMarkdown
+async function resumeAfterNavigation(fromName: RouteLocationNormalized['name']) {
+  if (!leaving || fromName !== 'AskAI' || router.currentRoute.value.name !== 'AskAI') return
+  leaving = false
+  resumeSaving.value = false
+  treeRetrying.value = false
+  const id = sessionId.value
+  if (pendingDeletion && pendingDeletion.id === id) {
+    // Let the in-flight deletion update the session list before resuming.
+    const version = sessionVersion
+    await pendingDeletion.request.catch(() => { /* The request interceptor reports errors. */ })
+    if (disposed || leaving || version !== sessionVersion) return
+  }
+  if (id != null && deletedSessionIds.has(id)) {
+    await replaceDeletedSession(id)
+  } else if (sessionLoading.value) {
+    if (id) void switchSession(id)
+    else void newSession(false)
+  } else {
+    void refreshLearningTree()
+  }
+}
+
+const removeAfterEach = router.afterEach((_to, from, failure) => {
+  // A superseded navigation may still be followed by another pending leave.
+  if (!isNavigationFailure(failure, NavigationFailureType.cancelled)) void resumeAfterNavigation(from.name)
+})
+const removeRouteError = router.onError((_error, _to, from) => { void resumeAfterNavigation(from.name) })
+
+onBeforeUnmount(() => {
+  disposed = true
+  removeAfterEach()
+  removeRouteError()
+  ++sessionVersion
+  ++nodeRequestVersion
+  clearSuggestions()
+  stopStreaming()
+  stopTreePolling()
+  if (scrollFrame !== undefined) cancelAnimationFrame(scrollFrame)
+})
+
+function scrollToBottom() {
+  if (scrollFrame !== undefined || !followChat) return
+  scrollFrame = requestAnimationFrame(() => {
+    scrollFrame = undefined
+    const el = chatArea.value
+    if (!el || !followChat) return
+    el.scrollTop = el.scrollHeight
+    lastScrollTop = el.scrollTop
+  })
+}
+
+function onChatScroll() {
+  const el = chatArea.value
+  if (!el) return
+  if (el.scrollHeight - el.clientHeight - el.scrollTop <= 80) {
+    if (!followChat) {
+      followChat = true
+      scrollToBottom()
+    }
+  } else if (el.scrollTop < lastScrollTop) followChat = false
+  lastScrollTop = el.scrollTop
+}
+
+watch(inputText, () => {
+  const input = inputArea.value
+  if (!input) return
+  const previousHeight = input.getBoundingClientRect().height
+  input.style.transition = 'none'
+  input.style.height = '0px'
+  const height = Math.min(input.scrollHeight, 120)
+  input.style.height = `${previousHeight}px`
+  input.getBoundingClientRect()
+  input.style.transition = ''
+  input.style.height = `${height}px`
+  scrollToBottom()
+}, { flush: 'post' })
 
 function onInputKeydown(event: KeyboardEvent) {
   if (event.key !== 'Enter' || event.shiftKey || event.ctrlKey || event.altKey || event.metaKey || event.isComposing || event.keyCode === 229) return
   event.preventDefault()
   void send()
-}
-
-function responseStatus(message: ChatMessage) {
-  if (message.status === 'stopped') return '已停止生成'
-  if (message.status === 'truncated') return message.error || '回答达到长度限制，内容未完整生成'
-  if (message.status === 'failed') return message.error || '回答未完成，请重新提问'
-  return ''
 }
 
 function retryMessage(index: number) {
@@ -513,13 +645,16 @@ function retryMessage(index: number) {
 }
 
 /** Hide internal roles, preserving every character of user-facing message content. */
-function displayMessages(msgs: any[]): ChatMessage[] {
+function displayMessages(msgs: ChatMessageDTO[]): ChatMessage[] {
   return msgs.filter(m => m.role === 'user' || (m.role === 'assistant' && !m.metadata?.includes('"tool_calls"'))).map(m => {
-    let metadata: Record<string, any> = {}
+    let metadata: { response_status?: unknown; error_message?: unknown } | null = null
     if (m.metadata) {
       try { metadata = JSON.parse(m.metadata) } catch { /* Older metadata may be plain text. */ }
     }
-    return { id: m.id, role: m.role, content: m.content || '', status: metadata.response_status, error: metadata.error_message }
+    const status = metadata?.response_status
+    const error = metadata?.error_message
+    return { clientId: ++nextMessageId, id: m.id, role: m.role, content: m.content || '',
+      status: typeof status === 'string' ? status : undefined, error: typeof error === 'string' ? error : undefined }
   }).filter(m => m.role === 'user' || m.content || m.status)
 }
 
@@ -530,74 +665,41 @@ watch(() => [route.query.sessionId, route.query.new], ([id, startNew]) => {
 })
 watch(() => route.query.messageId, () => { void focusSourceMessage() })
 async function focusSourceMessage() {
-  if (route.query.messageId) returnToChat()
+  const version = sessionVersion
+  if (!route.query.messageId) { scrollToBottom(); return }
+  returnToChat()
   await nextTick()
+  if (disposed || version !== sessionVersion) return
   const id = Number(route.query.messageId)
-  if (Number.isSafeInteger(id) && id > 0) document.getElementById(`chat-message-${id}`)?.scrollIntoView({ block: 'center' })
+  const message = Number.isSafeInteger(id) && id > 0 ? document.getElementById(`chat-message-${id}`) : null
+  if (message) {
+    followChat = false
+    message.scrollIntoView({ block: 'center' })
+  }
 }
 </script>
 
 <template>
   <div class="ask-layout">
-    <!-- Resume sidebar -->
-    <div v-if="sidebarOpen" class="ask-sidebar" @keydown.esc="sidebarOpen = false">
-      <div class="sb-hdr">
-        <span>简历</span>
-        <button class="sb-close" @click="sidebarOpen = false" title="收起简历" aria-label="收起简历">✕</button>
-      </div>
-      <div v-if="resumeList.length === 0" class="sb-empty">暂无已解析的简历</div>
-      <div class="sb-list">
-        <button
-          v-for="r in resumeList" :key="r.id"
-          :class="['sb-item', sessionResumeId === Number(r.id) ? 'sb-on' : '']"
-          :aria-pressed="sessionResumeId === Number(r.id)"
-          :disabled="resumeSaving || sessionLoading"
-          @click="setSessionResume(Number(r.id))"
-        >
-          <span class="sb-fn">{{ r.fileName }}</span>
-          <span v-if="sessionResumeId === Number(r.id)" class="sb-chk">✓</span>
-        </button>
-      </div>
-      <div class="sb-divider"></div>
-      <button
-        :class="['sb-item', sessionResumeId === null ? 'sb-on' : '']"
-        :aria-pressed="sessionResumeId === null"
-        :disabled="resumeSaving || sessionLoading"
-        @click="setSessionResume(null)"
-      >
-        <span class="sb-mut">不关联简历</span>
-        <span v-if="sessionResumeId === null" class="sb-chk">✓</span>
-      </button>
-    </div>
-
-    <!-- Sidebar open button (shown when sidebar is closed) -->
-    <button v-if="!sidebarOpen" class="sb-open" @click="sidebarOpen = true" title="简历" aria-label="打开简历侧栏">
-      <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M3 3h10v2H3V3zm0 4h10v2H3V7zm0 4h7v2H3v-2z" fill="currentColor"/></svg>
-    </button>
+    <ResumeSidebar v-model="sidebarOpen" :resume-list="resumeList" :session-resume-id="sessionResumeId"
+      :disabled="resumeSaving || sessionLoading" @select="setSessionResume" />
 
     <div class="ask">
       <!-- Top bar -->
-      <div class="ask-top">
+      <div class="ask-top" :class="{ 'with-resume-toggle': !sidebarOpen }">
         <span class="ask-title">AI 学习助手</span>
         <div class="sess-group">
           <span class="sess-id">会话 #{{ sessionId || '—' }}</span>
           <span v-if="lastUsage" class="sess-usage" title="本次对话累计消耗 token 数">↑{{ lastUsage.prompt }} ↓{{ lastUsage.completion }} = {{ lastUsage.total }}</span>
-          <button class="sess-btn" @click="loadSessions">切换</button>
-          <button class="sess-btn sess-new" @click="newSession()">+ 新对话</button>
+          <button class="sess-btn" :disabled="deletingSession" @click="loadSessions">切换</button>
+          <button class="sess-btn sess-new" :disabled="deletingSession" @click="newSession()">+ 新对话</button>
           <button class="sess-btn tree-toggle" :aria-expanded="treeOpen" @click="treeOpen = !treeOpen">{{ treeOpen ? '收起目录' : '问题目录' }}</button>
         </div>
       </div>
 
-      <!-- Session list dialog -->
-      <el-dialog v-model="showingSessions" title="会话列表" width="400px">
-        <div v-if="!sessions.length" style="color:var(--text-mut)">暂无历史会话</div>
-        <button v-for="s in sessions" :key="s.id" class="sess-row" @click="switchSession(s.id)">
-          <span>{{ s.title || '会话 #' + s.id }}</span>
-          <span style="font-size:11px;color:var(--text-dim)">{{ s.updatedAt?.slice(0,10) }}</span>
-        </button>
-      </el-dialog>
+      <SessionListDialog v-model="showingSessions" :sessions="sessions" :session-id="sessionId"
+        :deleting="deletingSession" @select="switchSession" @delete="deleteSession" />
 
-      <!-- Hot suggestions -->
       <div v-if="linkedNote" class="linked-note">
         <span>正在学习：{{ linkedNote.title }}</span>
         <button v-if="hasHistoricalNote" class="sess-btn" :aria-pressed="!!historyNote" @click="openHistoricalNote">历史笔记</button>
@@ -608,48 +710,10 @@ async function focusSourceMessage() {
         <p>{{ sessionError }}</p>
         <button class="sess-btn" @click="sessionId ? switchSession(sessionId) : newSession(false)">重试</button>
       </div>
-      <section v-else-if="historyNote" ref="reviewArea" class="source-review history-note" aria-label="历史笔记">
-        <header class="source-review-header">
-          <div><span class="source-review-label">历史笔记 · 只读</span><h2>{{ historyNote.title }}</h2></div>
-          <button class="sess-btn" @click="returnToChat">返回最新聊天</button>
-        </header>
-        <div class="history-note-meta">
-          <span>原学习状态：{{ historyNote.status === 'PENDING' ? '待弄懂' : historyNote.status === 'REVIEW' ? '待复习' : '已理解' }}</span>
-          <span v-if="historyNote.createdAt">创建于 {{ historyNote.createdAt.slice(0, 10) }}</span>
-        </div>
-        <section v-if="historyNote.confusion" class="history-note-confusion">
-          <h3>当时的困惑</h3>
-          <div class="source-message-content" v-html="md(historyNote.confusion)"></div>
-        </section>
-        <div class="source-message-content history-note-content" v-html="md(historyNote.content)"></div>
-        <details class="history-note-sources">
-          <summary>保存的原始问答（{{ historyNote.sources.length }} 条）</summary>
-          <article v-for="source in historyNote.sources" :key="source.id" class="source-message history-note-source" :class="source.role">
-            <div class="source-message-role">{{ source.role === 'user' ? '问题' : '回答' }}</div>
-            <div class="source-message-content" v-html="md(source.content)"></div>
-          </article>
-          <p v-if="!historyNote.sources.length" class="source-review-notice">这份历史笔记没有保存原始问答快照。</p>
-        </details>
-      </section>
-      <section v-else-if="nodeReview" ref="reviewArea" class="source-review" aria-label="原问答回看">
-        <header class="source-review-header">
-          <div><span class="source-review-label">原问答</span><h2>{{ nodeReview.title }}</h2></div>
-          <button class="sess-btn" @click="returnToChat">返回最新聊天</button>
-        </header>
-        <p v-if="nodeReviewLoading" class="source-review-notice" role="status">正在读取原问答…</p>
-        <div v-else-if="nodeReviewError" class="source-review-notice" role="status">
-          <p>{{ nodeReviewError }}</p>
-          <button class="sess-btn" @click="selectTreeNode(selectedNode)">重新读取</button>
-        </div>
-        <div v-else-if="!nodeReview.messages.length" class="source-review-notice">
-          <p>这个节点尚未关联原问答。{{ hasHistoricalNote ? '已有内容保留在历史笔记中。' : '可以返回聊天查看历史。' }}</p>
-          <button v-if="hasHistoricalNote" class="sess-btn" @click="openHistoricalNote">查看历史笔记</button>
-        </div>
-        <article v-for="source in nodeReview.messages" v-else :key="source.id" class="source-message" :class="source.role">
-          <div class="source-message-role">{{ source.role === 'user' ? '问题' : '回答' }}</div>
-          <div class="source-message-content" v-html="md(source.content)"></div>
-        </article>
-      </section>
+      <SourceReviewPanel v-else-if="historyNote || nodeReview" ref="reviewPanel"
+        :history-note="historyNote" :node-review="nodeReview" :node-review-loading="nodeReviewLoading"
+        :node-review-error="nodeReviewError" :has-historical-note="hasHistoricalNote"
+        @back="returnToChat" @retry="selectTreeNode(selectedNode)" @open-historical-note="openHistoricalNote" />
       <div v-else-if="showHot" class="hot-zone">
         <h2 class="hot-h2">今天想弄懂什么？</h2>
         <p class="hot-p">{{ automaticNotes ? '顺着问题聊下去，聊过的内容会自动整理成目录。' : '提问、追问，把没弄懂的地方讲清楚。' }}</p>
@@ -660,28 +724,9 @@ async function focusSourceMessage() {
       </div>
 
       <!-- Chat messages -->
-      <div v-else ref="chatArea" class="chat-zone" role="log" aria-live="polite">
-        <div v-for="(msg, i) in messages" :key="i" :id="msg.id ? `chat-message-${msg.id}` : undefined"
-          :class="['msg', msg.role, i === messages.length-1 && msg.role === 'assistant' && !loading ? 'msg-latest' : '']">
-          <div class="msg-av" :class="{ 'av-ai': msg.role === 'assistant', pulse: msg.role === 'assistant' && i === messages.length - 1 && loading }">{{ msg.role === 'user' ? 'U' : 'AI' }}</div>
-          <div class="msg-bd">
-            <div v-if="msg.content" class="msg-bub" v-html="md(msg.content)"></div>
-            <div v-else-if="msg.role === 'assistant' && i === messages.length - 1 && loading" class="think-dots" role="status" aria-label="正在生成回答"><span></span><span></span><span></span></div>
-
-            <!-- Tool calls -->
-            <div v-if="msg.toolCalls?.length" class="tcs">
-              <div v-for="(tc, tci) in msg.toolCalls" :key="tci" :class="['tcs-i', tc.status]">
-                <span class="tcs-dot"></span>
-                <span class="tcs-name">{{ tc.name }}</span>
-                <span class="tcs-st">{{ tc.status === 'running' ? '执行中...' : tc.status === 'failed' ? '失败' : tc.status === 'stopped' ? '已停止' : '完成' }}</span>
-                <span v-if="tc.status === 'completed' && tc.result" class="tcs-ok">✓</span>
-              </div>
-            </div>
-            <div v-if="responseStatus(msg) && responseStatus(msg) !== msg.content" class="response-status" role="status">{{ responseStatus(msg) }}</div>
-            <button v-if="msg.role === 'assistant' && msg.status && msg.status !== 'completed' && !loading" class="sess-btn" @click="retryMessage(i)">重新提问</button>
-            <button v-if="msg.role === 'assistant' && i === messages.length - 1 && loading" class="stop-btn" @click="stopStreaming">停止生成</button>
-          </div>
-        </div>
+      <div v-else ref="chatArea" class="chat-zone" role="log" aria-live="polite" @scroll.passive="onChatScroll">
+        <ChatMessageItem v-for="(msg, i) in messages" :key="msg.clientId" :message="msg"
+          :latest="i === messages.length - 1" :loading="loading" @retry="retryMessage(i)" @stop="stopStreaming" />
       </div>
 
       <!-- Input -->
@@ -714,6 +759,7 @@ async function focusSourceMessage() {
             rows="1"
             :disabled="loading || sessionLoading || !!sessionError || !sessionId"
             @keydown="onInputKeydown"
+            @transitionend.self="scrollToBottom"
           ></textarea>
           <button class="inp-send" aria-label="发送消息" :disabled="!inputText.trim() || loading || sessionLoading || !!sessionError || !sessionId" @click="send()">
             <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 8L14 2L8 14L6 9L2 8Z" fill="currentColor"/></svg>
@@ -733,52 +779,25 @@ async function focusSourceMessage() {
 
 <style scoped>
 .linked-note { display: flex; align-items: baseline; flex-wrap: wrap; gap: 10px; padding: 10px 0 16px; color: var(--text-mut); font-size: 13px; overflow-wrap: anywhere; }
-.msg:target { outline: 1px solid var(--accent); }
-.source-review { flex: 1; min-height: 0; overflow-y: auto; padding-bottom: 20px; }
-.source-review-header { display: flex; align-items: flex-start; justify-content: space-between; gap: 16px; padding: 12px 0 20px; border-bottom: 1px solid var(--border); margin-bottom: 20px; }
-.source-review-header>div { min-width: 0; }
-.source-review-header h2 { font: 500 18px/1.65 var(--font); margin-top: 6px; overflow-wrap: anywhere; }
-.source-review-header button { flex: none; }
-.source-review-label { color: var(--text-mut); font-size: 11px; }
-.source-review-notice { color: var(--text-mut); line-height: 1.8; font-size: 13px; }
-.source-review-notice .sess-btn { margin-top: 10px; }
-.source-message { margin-bottom: 25px; }
-.source-message-role { font-size: 11px; color: var(--text-mut); margin-bottom: 8px; }
-.source-message.user { padding: 14px 16px; border-radius: 10px; background: var(--bg-hover); }
-.source-message-content { font-size: 14px; line-height: 1.85; overflow-wrap: anywhere; }
-.source-message-content :deep(p) { margin-bottom: 10px; }
-.source-message-content :deep(pre) { background: var(--bg-code); padding: 12px; border-radius: 8px; overflow-x: auto; white-space: pre; font: 12px/1.7 var(--font-mono); }
-.source-message-content :deep(ul), .source-message-content :deep(ol) { padding-left: 22px; }
-.source-message-content :deep(table) { display: block; max-width: 100%; overflow-x: auto; border-collapse: collapse; }
-.source-message-content :deep(th), .source-message-content :deep(td) { border-bottom: 1px solid var(--border); padding: 7px 10px; }
-.source-message-content :deep(img) { max-width: 100%; height: auto; }
-.source-message-content :deep(a) { color: var(--accent); }
-.history-note-meta { display: flex; flex-wrap: wrap; gap: 8px 16px; color: var(--text-mut); font-size: 12px; margin-bottom: 20px; }
-.history-note-confusion { margin-bottom: 24px; }
-.history-note-confusion h3 { margin-bottom: 8px; font-size: 13px; font-weight: 500; color: var(--text-mut); }
-.history-note-sources { border-top: 1px solid var(--border); margin-top: 24px; padding-top: 18px; }
-.history-note-sources summary { cursor: pointer; margin-bottom: 18px; color: var(--text-mut); font-size: 13px; }
 
-.response-status { margin-top: 8px; color: var(--text-mut); font-size: 13px; }
 .ask-layout { display: flex; height: 100%; min-height: 0; position: relative; }
 
 .ask {
   flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0;
-  padding: 24px 32px 20px;
+  padding: 0 12px 4px;
 }
 
 /* ====== Top ====== */
 .ask-top { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 12px; align-items: center; padding-bottom: 18px; }
+.ask-top.with-resume-toggle { padding-left: 32px; }
 .ask-title { font-weight: 700; font-size: 15px; font-family: var(--font-display); }
 .sess-group { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
 .sess-id { font-size: 11px; color: var(--text-dim); font-feature-settings: "tnum"; font-family: var(--font-mono); }
 .sess-usage { font-size: 10px; color: var(--text-dim); font-feature-settings: "tnum"; font-family: var(--font-mono); }
-.sess-btn { border: 1px solid var(--border); background: var(--bg-glass); color: var(--text-mut); padding: 4px 10px; border-radius: 6px; font-size: 11px; cursor: pointer; font-family: var(--font); backdrop-filter: blur(8px); transition: all 0.15s; }
-.sess-btn:hover { border-color: var(--border-active); color: var(--text); }
+:deep(.sess-btn) { border: 1px solid var(--border); background: var(--bg-glass); color: var(--text-mut); padding: 4px 10px; border-radius: 6px; font-size: 11px; cursor: pointer; font-family: var(--font); backdrop-filter: blur(8px); transition: all 0.15s; }
+:deep(.sess-btn:hover) { border-color: var(--border-active); color: var(--text); }
 .sess-new { border-color: var(--accent); color: var(--accent); }
 .sess-new:hover { background: var(--accent-glow); }
-.sess-row { width: 100%; text-align: left; gap: 12px; border: none; background: transparent; color: var(--text); display: flex; justify-content: space-between; padding: 10px 14px; border-radius: 8px; cursor: pointer; transition: background 0.1s; }
-.sess-row:hover { background: var(--bg-hover); }
 
 /* ====== Hot zone ====== */
 .hot-zone {
@@ -797,50 +816,7 @@ async function focusSourceMessage() {
 .hq-item:hover { border-color: var(--border-active); background: var(--bg-hover); }
 
 /* ====== Chat ====== */
-.chat-zone { flex: 1; overflow-y: auto; padding: 8px 0 20px; display: flex; flex-direction: column; gap: 18px; }
-.msg { display: flex; gap: 12px; animation: msgIn 0.3s ease-out; }
-.msg.user { flex-direction: row-reverse; }
-@keyframes msgIn { from { opacity: 0; transform: translateY(8px); } to { opacity: 1; transform: translateY(0); } }
-.msg-av {
-  width: 28px; height: 28px; border-radius: 8px; background: var(--bg-glass);
-  border: 1px solid var(--border); display: flex; align-items: center; justify-content: center;
-  font-size: 10px; font-weight: 700; color: var(--text-mut); flex-shrink: 0;
-  backdrop-filter: blur(8px);
-}
-.av-ai { border-color: rgba(56,189,248,0.15); box-shadow: 0 0 8px rgba(56,189,248,0.08); }
-.msg-bd { min-width: 0; max-width: calc(100% - 40px); }
-.msg-bub { padding: 12px 16px; border-radius: 14px; font-size: 14px; line-height: 1.7; word-break: break-word; }
-.msg.user .msg-bub { background: var(--accent); color: var(--on-accent); border-bottom-right-radius: 6px; }
-.msg:not(.user) .msg-bub {
-  background: var(--bg-glass); border: 1px solid var(--border);
-  border-bottom-left-radius: 6px; backdrop-filter: blur(8px);
-}
-.msg-bub :deep(p) { margin: 0 0 6px; }
-.msg-bub :deep(pre) { background: var(--bg-code); color: var(--text); padding: 10px 14px; border-radius: 8px; overflow-x: auto; font-size: 12px; margin: 8px 0; }
-.msg-bub :deep(code) { font-family: var(--font-mono); font-size: 12px; }
-.msg-latest .av-ai { animation: glowPulse 2s ease-in-out infinite; }
-@keyframes glowPulse { 0%,100% { box-shadow: 0 0 6px rgba(56,189,248,0.08); } 50% { box-shadow: 0 0 14px rgba(56,189,248,0.18); } }
-
-/* ====== Thinking ====== */
-.think-dots { display: flex; gap: 5px; padding: 12px 16px; background: var(--bg-glass); border: 1px solid var(--border); border-radius: 14px; backdrop-filter: blur(8px); }
-.think-dots span { width: 5px; height: 5px; border-radius: 50%; background: var(--accent); animation: td 1.2s infinite ease-in-out; opacity: 0.4; }
-.think-dots span:nth-child(2) { animation-delay: 0.2s; }
-.think-dots span:nth-child(3) { animation-delay: 0.4s; }
-@keyframes td { 0%,80%,100% { opacity: 0.2; transform: scale(0.7); } 40% { opacity: 1; transform: scale(1.2); } }
-.stop-btn { margin-top: 6px; font-size: 11px; border: 1px solid var(--border); background: var(--bg-glass); color: var(--text-mut); padding: 4px 10px; border-radius: 6px; cursor: pointer; font-family: var(--font); transition: all 0.15s; }
-.stop-btn:hover { border-color: var(--red); color: var(--red); }
-
-/* ====== Tool calls ====== */
-.tcs { margin-top: 8px; display: flex; flex-direction: column; gap: 3px; }
-.tcs-i { display: flex; align-items: center; gap: 6px; padding: 4px 10px; background: var(--bg-glass); border: 1px solid var(--border); border-radius: 6px; font-size: 11px; backdrop-filter: blur(4px); }
-.tcs-dot { width: 6px; height: 6px; border-radius: 50%; flex-shrink: 0; }
-.tcs-i.running .tcs-dot { background: var(--amber); animation: pulse 1s infinite; }
-.tcs-i.completed .tcs-dot { background: var(--green); }
-.tcs-name { font-weight: 600; color: var(--text); }
-.tcs-st { color: var(--text-dim); }
-.tcs-ok { color: var(--green); font-size: 12px; margin-left: auto; }
-@keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.3; } }
-
+.chat-zone { flex: 1; overflow-y: auto; overflow-anchor: none; padding: 8px 0 20px; display: flex; flex-direction: column; gap: 18px; }
 /* ====== Input ====== */
 .inp-bar { padding-top: 12px; }
 .inp-options { display: flex; flex-wrap: wrap; gap: 8px 18px; align-items: center; margin-bottom: 10px; }
@@ -868,8 +844,9 @@ async function focusSourceMessage() {
 .inp-text {
   flex: 1; min-width: 0; background: none; border: none; color: var(--text); font-size: 14px;
   font-family: var(--font); resize: none; outline: none; line-height: 1.5;
-  padding: 6px 0; max-height: 120px;
+  padding: 6px 0; min-height: 33px; max-height: 120px; transition: height 120ms ease-out;
 }
+@media (prefers-reduced-motion: reduce) { .inp-text { transition: none; } }
 .inp-text::placeholder { color: var(--text-dim); }
 .inp-send {
   width: 36px; height: 36px; border-radius: 50%; border: none;
@@ -879,105 +856,28 @@ async function focusSourceMessage() {
 .inp-send:hover:not(:disabled) { background: var(--accent-dim); transform: scale(1.05); }
 .inp-send:disabled { opacity: 0.2; cursor: not-allowed; transform: none; }
 
-/* ====== Sidebar open button (float left when closed) ====== */
-.sb-open {
-  position: absolute; left: 8px; top: 24px; z-index: 10;
-  width: 24px; height: 24px; border-radius: 6px; border: 1px solid var(--border);
-  background: var(--bg-glass); color: var(--text-dim); cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
-  backdrop-filter: blur(8px); transition: all 0.15s;
-}
-.sb-open:hover { border-color: var(--border-active); color: var(--text); }
-
-/* ====== Sidebar — B style ====== */
-.ask-sidebar {
-  width: 200px; flex-shrink: 0;
-  background: var(--bg-sidebar); border-right: 1px solid var(--border);
-  padding: 24px 12px; display: flex; flex-direction: column; gap: 2px;
-  overflow-y: auto;
-}
-.sb-hdr {
-  display: flex; align-items: center; justify-content: space-between;
-  font-size: 10px; font-weight: 600; text-transform: uppercase;
-  letter-spacing: .35px; color: var(--text-dim);
-  padding: 0 4px 10px 8px;
-}
-.sb-close {
-  width: 18px; height: 18px; border-radius: 4px; border: none;
-  background: transparent; color: var(--text-dim); cursor: pointer;
-  display: flex; align-items: center; justify-content: center;
-  font-size: 10px; transition: all 0.12s;
-}
-.sb-close:hover { background: var(--bg-hover); color: var(--text-mut); }
-.sb-empty { font-size: 11px; color: var(--text-dim); padding: 20px 8px; text-align: center; }
-.sb-list { display: flex; flex-direction: column; gap: 1px; padding: 0; }
-
-.sb-item {
-  width: 100%; background: transparent; text-align: left;
-  display: flex; align-items: center; gap: 8px;
-  padding: 7px 10px; border-radius: 6px; cursor: pointer; font-size: 12px;
-  color: var(--text-mut); border: 1px solid transparent;
-  transition: all 0.12s; user-select: none;
-}
-.sb-item::before {
-  content: ''; width: 5px; height: 5px; border-radius: 50%;
-  background: currentColor; opacity: 0.35; flex-shrink: 0;
-}
-.sb-item:hover {
-  background: var(--bg-hover);
-  border-color: var(--border);
-  color: var(--text);
-}
-.sb-item.sb-on {
-  background: var(--accent-glow);
-  border-color: var(--accent);
-  color: var(--accent);
-}
-.sb-item.sb-on::before { opacity: 0.7; }
-
-.sb-fn { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.sb-chk { font-size: 10px; opacity: 0.5; flex-shrink: 0; }
-.sb-item.sb-on .sb-chk { opacity: 0.7; }
-.sb-mut { color: var(--text-dim); }
-
-.sb-divider {
-  margin: 8px 8px 4px; border-top: 1px solid var(--border);
-}
-.sb-item:disabled { cursor: wait; }
 .inp-text:focus-visible { outline: none; }
 .inp-pill:focus-within { border-color: var(--accent); }
-@media (max-width: 1100px) {
-  .ask { padding: 16px 18px 12px; }
-  .ask-top { flex-wrap: wrap; gap: 12px; padding-left: 32px; }
-  .sess-group { flex-wrap: wrap; }
-  .sb-open { left: 0; top: 14px; }
-  .ask-sidebar { position: absolute; inset: 0 auto 0 0; z-index: 15; width: min(280px, 100%); background: var(--bg-panel); box-shadow: 8px 0 24px rgba(0,0,0,.15); }
-}
+
 @media (max-width: 900px) {
   .ask-layout { flex-direction: column; overflow-y: auto; }
   .ask { flex: 0 0 auto; min-height: min(650px, 78vh); }
   .chat-zone { flex: 0 1 auto; max-height: 50vh; min-height: 150px; }
-  .source-review { flex: 0 1 auto; max-height: 55vh; min-height: 200px; }
-  .source-review-header { flex-wrap: wrap; gap: 10px; }
   .inp-bar { margin-top: auto; }
 }
 @media (max-width: 768px) {
-  .ask { padding-top: 0; }
+  .ask { padding: 0 0 8px; }
   .ask-top { padding-bottom: 12px; align-items: flex-start; }
   .sb-open { top: 0; width: 28px; height: 28px; }
   .sess-group { width: 100%; }
   .sess-usage { flex-basis: 100%; order: 1; }
-  .sess-id, .sess-btn, .sess-usage { font-size: 12px; }
+  .sess-id, .sess-usage, :deep(.sess-btn) { font-size: 12px; }
   .hot-zone { min-height: 0; overflow-y: auto; padding-bottom: 12px; justify-content: flex-start; padding-top: 24px; }
   .hot-h2 { font-size: 22px; }
   .hot-p { margin-bottom: 20px; }
   .hot-q { width: 100%; }
   .hq-item { padding: 12px; }
   .chat-zone { min-height: 0; }
-  .msg { gap: 8px; }
-  .msg-bd { max-width: calc(100% - 36px); }
-  .msg-bub { padding: 10px 12px; }
   .inp-pill { padding-left: 12px; }
-  .sb-close { width: 32px; height: 32px; font-size: 14px; }
 }
 </style>

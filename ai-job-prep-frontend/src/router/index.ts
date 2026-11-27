@@ -25,11 +25,12 @@ const routes: RouteRecordRaw[] = [
       { path: 'profile', name: 'UserProfile', component: () => import('@/views/ProfilePage.vue'), meta: { title: '用户画像', icon: 'User' } },
       { path: 'admin/knowledge-bases', name: 'AdminKnowledgeBases', component: () => import('@/views/admin/KnowledgeBaseList.vue'), meta: { title: '知识库管理', hidden: true } },
       { path: 'admin/knowledge-bases/:id', name: 'AdminKnowledgeBaseDetail', component: () => import('@/views/admin/KnowledgeBaseDetail.vue'), meta: { title: '知识库详情', hidden: true }, props: true },
-      { path: 'admin/es', name: 'EsIndexList', component: () => import('@/views/admin/EsIndexList.vue'), meta: { title: 'ES 管理', hidden: true } },
-      { path: 'admin/es/:index', name: 'EsIndexDetail', component: () => import('@/views/admin/EsIndexDetail.vue'), meta: { title: 'ES 详情', hidden: true }, props: true },
-      { path: 'admin/settings', name: 'Settings', component: () => import('@/views/admin/SettingsPage.vue'), meta: { title: '检索配置' } },
+      { path: 'admin/es', name: 'EsIndexList', component: () => import('@/views/admin/EsIndexList.vue'), meta: { title: 'ES 管理', hidden: true, requiresAdmin: true } },
+      { path: 'admin/es/:index', name: 'EsIndexDetail', component: () => import('@/views/admin/EsIndexDetail.vue'), meta: { title: 'ES 详情', hidden: true, requiresAdmin: true }, props: true },
+      { path: 'admin/settings', name: 'Settings', component: () => import('@/views/admin/SettingsPage.vue'), meta: { title: '检索配置', requiresAdmin: true } },
     ],
   },
+  { path: '/:pathMatch(.*)*', redirect: '/ask' },
 ]
 
 const router = createRouter({ history: createWebHistory(), routes })
@@ -50,6 +51,9 @@ router.beforeEach(async (to) => {
   }
 
   if (auth.isLoggedIn) {
+    if (to.meta.requiresAdmin && auth.user?.role !== 'admin') {
+      return { name: 'AskAI' }
+    }
     const { useFeaturesStore } = await import('@/stores/features.store')
     const features = useFeaturesStore()
     await features.load()
@@ -62,6 +66,12 @@ router.beforeEach(async (to) => {
   if (auth.isLoggedIn && to.meta.guest) {
     return { name: 'AskAI' }
   }
+})
+
+router.afterEach((to, _from, failure) => {
+  if (failure) return
+  const title = to.meta.title
+  document.title = title ? `${title} · MemorAI` : 'MemorAI'
 })
 
 export default router

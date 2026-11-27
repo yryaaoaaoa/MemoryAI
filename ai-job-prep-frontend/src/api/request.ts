@@ -14,7 +14,7 @@ request.interceptors.response.use(
   (response) => {
     const body = response.data as ApiResponse<unknown>
     if (body.code !== 0 && body.code !== 200) {
-      ElMessage.error(body.message || '请求失败')
+      ElMessage.error({ message: body.message || '请求失败', grouping: true })
       return Promise.reject(new Error(body.message))
     }
     return body.data as any
@@ -23,7 +23,7 @@ request.interceptors.response.use(
     if (error.response?.status === 401) {
       const url = error.config?.url
       if (url === '/api/auth/login') {
-        ElMessage.error(error.response?.data?.message || '用户名或密码错误')
+        ElMessage.error({ message: error.response?.data?.message || '用户名或密码错误', grouping: true })
       } else if (url !== '/api/auth/me' && url !== '/api/auth/logout') {
         handleSessionExpiry()
       }
@@ -32,7 +32,7 @@ request.interceptors.response.use(
     const msg = error.config?.url === '/api/auth/logout'
       ? '退出失败，请重试'
       : error.response?.data?.message || error.message || '网络错误'
-    ElMessage.error(msg)
+    ElMessage.error({ message: msg, grouping: true })
     return Promise.reject(error)
   },
 )

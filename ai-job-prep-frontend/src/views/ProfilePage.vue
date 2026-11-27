@@ -61,7 +61,7 @@ function levelLabel(level: string) {
       <button class="pf-tab" @click="loadProfile">重试加载</button>
     </div>
 
-    <template v-if="profile">
+    <template v-else-if="profile">
       <!-- Stats row -->
       <div class="pf-stats">
         <div class="pf-stat">
@@ -153,7 +153,7 @@ function levelLabel(level: string) {
 
 <style scoped>
 .pf {
-  max-width: 640px; margin: 0 auto; padding: 32px 24px;
+  max-width: 640px; margin: 0 auto;
 }
 .pf-hd { margin-bottom: 24px; }
 .pf-hd h2 { font-size: 20px; font-weight: 700; margin: 0; }
@@ -161,6 +161,9 @@ function levelLabel(level: string) {
 .pf-empty { padding: 48px 0; text-align: center; color: var(--text-dim); font-size: 14px; }
 
 .pf-stats { display: flex; gap: 8px; margin-bottom: 28px; }
+@media (max-width: 600px) {
+  .pf-stats { display: grid; grid-template-columns: repeat(2, 1fr); }
+}
 .pf-stat {
   flex: 1; text-align: center; padding: 14px 8px;
   background: var(--bg-glass); border: 1px solid var(--border); border-radius: 10px;

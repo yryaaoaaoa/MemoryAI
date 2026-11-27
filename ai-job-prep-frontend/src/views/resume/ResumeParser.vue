@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatBytes } from '@/utils/format'
 import { ref, onMounted, onBeforeUnmount, computed } from 'vue'
 import { resumeApi, parseStructured } from '@/api/resume.api'
 import type { Resume, ResumeSection } from '@/api/resume.api'
@@ -64,8 +65,7 @@ async function handleUpload(param: { file: File }) {
     if (needsRetry(resume.status)) ElMessage.warning('这份简历解析失败，请在记录中选择重新解析。')
     else ElMessage.success(resume.status === 'READY' ? '这份简历已解析，可查看结果。' : '简历上传成功，后台解析中...')
     await loadList()
-  } catch (e: any) {
-    ElMessage.error(e?.message || '上传失败')
+  } catch { /* The request interceptor reports the error. */
   } finally {
     uploading.value = false
     progress.value = 0
@@ -144,12 +144,6 @@ async function deleteResume(resume: Resume) {
     clearTimeout(refreshTimer)
     if (!disposed && processingList.value.length) refreshTimer = setTimeout(loadList, 3000)
   }
-}
-
-function formatSize(bytes: number) {
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return (bytes / (1024 * 1024)).toFixed(1) + ' MB'
 }
 
 function sectionLabel(type: string): string {
@@ -243,7 +237,7 @@ onBeforeUnmount(() => { disposed = true; ++listVersion; clearTimeout(refreshTime
           </template>
         </el-table-column>
         <el-table-column label="大小" width="100">
-          <template #default="{ row }">{{ formatSize(row.fileSize) }}</template>
+          <template #default="{ row }">{{ formatBytes(row.fileSize) }}</template>
         </el-table-column>
         <el-table-column label="状态" width="100" align="center">
           <template #default="{ row }">
@@ -264,10 +258,8 @@ onBeforeUnmount(() => { disposed = true; ++listVersion; clearTimeout(refreshTime
             >
               查看解析
             </el-button>
-            <template v-else-if="needsRetry(row.status)">
-              <el-button text type="primary" size="small" :disabled="retrying || deletingId !== null" @click="openRetry(row)">重新解析</el-button>
-              <el-button text type="danger" size="small" :loading="deletingId === row.id" :disabled="retrying || deletingId !== null" @click="deleteResume(row)">删除</el-button>
-            </template>
+            <el-button v-else-if="needsRetry(row.status)" text type="primary" size="small" :disabled="retrying || deletingId !== null" @click="openRetry(row)">重新解析</el-button>
+            <el-button text type="danger" size="small" :loading="deletingId === row.id" :disabled="retrying || deletingId !== null" @click="deleteResume(row)">删除</el-button>
           </template>
         </el-table-column>
       </el-table>

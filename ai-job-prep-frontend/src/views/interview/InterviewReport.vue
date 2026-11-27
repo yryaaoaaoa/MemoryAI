@@ -8,6 +8,7 @@ const route = useRoute()
 const router = useRouter()
 let requestVersion = 0
 let pollTimer: ReturnType<typeof setTimeout> | null = null
+const maxPollAttempts = 60
 
 const report = ref<InterviewReportDTO | null>(null)
 const loading = ref(true)
@@ -16,7 +17,7 @@ const error = ref('')
 const canRetryEvaluation = ref(false)
 const retrying = ref(false)
 
-async function fetchReport(sessionId: string, version: number) {
+async function fetchReport(sessionId: string, version: number, attempt = 1) {
   loading.value = true
   polling.value = false
   error.value = ''
@@ -30,8 +31,12 @@ async function fetchReport(sessionId: string, version: number) {
         canRetryEvaluation.value = true
         return
       }
+      if (attempt >= maxPollAttempts) {
+        error.value = '等待评估超时，请稍后重试加载。'
+        return
+      }
       polling.value = true
-      pollTimer = setTimeout(() => fetchReport(sessionId, version), 3000)
+      pollTimer = setTimeout(() => fetchReport(sessionId, version, attempt + 1), 3000)
       return
     }
     report.value = res as InterviewReportDTO
@@ -189,7 +194,7 @@ function back() { router.push('/interview') }
 
     <div style="display:flex;gap:10px;margin-top:24px">
       <button class="btn btn-accent" @click="back">返回列表</button>
-      <button class="btn" @click="() => router.push('/interview')">新面试</button>
+      <button class="btn" @click="router.push('/interview?create=1')">新面试</button>
     </div>
   </div>
 </template>

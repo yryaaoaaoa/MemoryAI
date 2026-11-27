@@ -1,22 +1,32 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, watch } from 'vue'
-import { useRouter } from 'vue-router'
+import { ref, reactive, computed, onMounted, onBeforeUnmount, watch } from 'vue'
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { interviewApi } from '@/api/interview.api'
 import { resumeApi } from '@/api/resume.api'
 import type { Resume } from '@/api/resume.api'
+import { useAuthStore } from '@/stores/auth.store'
 import { useInterviewStore } from '@/stores/interview.store'
 import type { SkillDTO, SessionListItem, InterviewQuestionDTO } from '@/api/interview.api'
 
+const route = useRoute()
 const router = useRouter()
+const auth = useAuthStore()
 const store = useInterviewStore()
 
 type Phase = 'list' | 'setup' | 'interview' | 'completed'
 const phase = ref<Phase>('list')
 
+watch(() => route.query.create, (create) => {
+  if (create !== '1') return
+  phase.value = 'setup'
+  void router.replace('/interview')
+}, { immediate: true })
+
 // === List ===
 const sessions = ref<SessionListItem[]>([])
 const loading = ref(false)
+let sessionListVersion = 0
 const filterTab = ref<'all' | 'active' | 'done'>('all')
 
 const filteredSessions = computed(() => {
@@ -34,9 +44,13 @@ const statusMeta = (s: SessionListItem): string => {
 }
 
 async function loadSessions() {
+  const version = ++sessionListVersion
   loading.value = true
-  try { sessions.value = await interviewApi.listSessions() }
-  finally { loading.value = false }
+  try {
+    const list = await interviewApi.listSessions()
+    if (version === sessionListVersion) sessions.value = list
+  } catch { /* The request interceptor reports the error. */ }
+  finally { if (version === sessionListVersion) loading.value = false }
 }
 
 function viewSession(sid: string) {
@@ -75,6 +89,7 @@ const difficulty = ref('mid')
 const questionCount = ref(6)
 const interviewMode = ref('batch')
 const creating = ref(false)
+const createdSkills = reactive(new Map<string, string>())
 
 const resumeList = ref<Resume[]>([])
 const selectedResumeId = ref<number | null>(null)
@@ -89,17 +104,39 @@ onMounted(async () => {
 
 const skillDescr = computed(() => skills.value.find(s => s.id === selectedSkillId.value)?.description ?? '')
 
+function skillName(skillId: string) {
+  return skills.value.find(s => s.id === skillId)?.name || (skillId === 'custom' ? '自定义面试' : skillId)
+}
+
+const sessionSkillName = computed(() => {
+  const session = store.session
+  if (!session) return ''
+  const skillId = session.skillId
+    || sessions.value.find(s => s.sessionId === session.sessionId)?.skillId
+    || createdSkills.get(session.sessionId)
+    || ''
+  return skillName(skillId)
+})
+
 async function createSession() {
+  const skillId = selectedSkillId.value
+  const resumeId = selectedResumeId.value
   creating.value = true
   try {
     const created = await store.create({
-      skillId: selectedSkillId.value,
+      skillId,
       difficulty: difficulty.value,
       questionCount: questionCount.value,
       mode: interviewMode.value,
-      resumeId: selectedResumeId.value,
+      resumeId,
     })
-    if (created) phase.value = 'interview'
+    if (created) {
+      if (resumeId === null && !createdSkills.has(created.sessionId) && !sessions.value.some(s => s.sessionId === created.sessionId)) {
+        createdSkills.set(created.sessionId, skillId)
+      }
+      phase.value = 'interview'
+      void loadSessions()
+    }
   } catch { /* handled */ }
   finally { creating.value = false }
 }
@@ -111,6 +148,40 @@ const saving = ref(false)
 const completing = ref(false)
 const answerBusy = computed(() => submitting.value || saving.value || completing.value)
 const currentQuestion = ref<InterviewQuestionDTO | null>(null)
+const hasUnsavedDraft = computed(() => phase.value === 'interview' && !!store.session && !!currentQuestion.value
+  && answerText.value !== (currentQuestion.value.userAnswer ?? ''))
+
+async function confirmLeavingInterview() {
+  if (!hasUnsavedDraft.value) return true
+  try {
+    await ElMessageBox.confirm('当前回答有未保存的改动，离开后将丢失。', '离开面试', {
+      confirmButtonText: '离开', cancelButtonText: '继续答题', type: 'warning',
+    })
+    return true
+  } catch { return false }
+}
+
+function beforeUnload(event: BeforeUnloadEvent) {
+  if (!hasUnsavedDraft.value) return
+  event.preventDefault()
+  event.returnValue = true
+}
+
+onBeforeRouteLeave(confirmLeavingInterview)
+let unregisterBeforeLogout: (() => void) | undefined
+onMounted(() => { unregisterBeforeLogout = auth.registerBeforeLogout(confirmLeavingInterview) })
+watch(hasUnsavedDraft, dirty => {
+  if (dirty) window.addEventListener('beforeunload', beforeUnload)
+  else window.removeEventListener('beforeunload', beforeUnload)
+})
+onBeforeUnmount(() => {
+  unregisterBeforeLogout?.()
+  window.removeEventListener('beforeunload', beforeUnload)
+})
+
+async function exitInterview() {
+  if (await confirmLeavingInterview()) phase.value = 'list'
+}
 
 watch(() => store.session, (s) => {
   if (!s) return
@@ -146,6 +217,7 @@ async function submitAnswer() {
     const questionIndex = currentQuestion.value.questionIndex
     const answer = answerText.value
     const result = await interviewApi.submitAnswer(s.sessionId, questionIndex, answer)
+    if (store.session !== s) return
     const questions = s.questions.map(q => q.questionIndex === questionIndex ? { ...q, userAnswer: answer } : q)
     if (result.nextQuestion) questions[result.nextQuestion.questionIndex] = result.nextQuestion
     store.session = { ...s, questions, currentQuestionIndex: result.currentIndex, totalQuestions: result.totalQuestions,
@@ -212,7 +284,7 @@ function statusBadgeClass(status: string): string {
     <div v-for="s in filteredSessions" :key="s.sessionId" class="sc">
       <div class="sc-body" role="button" tabindex="0" @click="openSession(s)" @keydown.enter="openSession(s)" @keydown.space.prevent="openSession(s)">
         <div class="sc-hdr">
-          <span class="sc-title">{{ s.skillId }}</span>
+          <span class="sc-title">{{ skillName(s.skillId) }}</span>
           <span :class="statusBadgeClass(s.status)">{{ statusMeta(s) }}</span>
         </div>
         <div class="sc-meta">
@@ -287,8 +359,8 @@ function statusBadgeClass(status: string): string {
 <!-- ════════════ 3 · 答题 ════════════ -->
 <div v-else-if="phase === 'interview'" class="page">
   <div class="ph">
-    <div><h1 class="pg-ttl">模拟面试</h1><p class="pg-sub">{{ store.session ? 'Java 后端' : '' }}</p></div>
-    <button class="btn" :disabled="answerBusy" @click="phase='list'">退出</button>
+    <div><h1 class="pg-ttl">模拟面试</h1><p class="pg-sub">{{ sessionSkillName }}</p></div>
+    <button class="btn" :disabled="answerBusy" @click="exitInterview">退出</button>
   </div>
 
   <div class="pv">

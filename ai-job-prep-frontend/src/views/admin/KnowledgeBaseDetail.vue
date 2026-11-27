@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatBytes } from '@/utils/format'
 import { ref, computed, onBeforeUnmount, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessageBox, ElMessage } from 'element-plus'
@@ -61,12 +62,6 @@ watch(chunksDialogVisible, visible => { if (!visible) ++chunksRequest })
 
 function goBack() {
   router.push('/admin/knowledge-bases')
-}
-
-function formatFileSize(bytes: number): string {
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  return (bytes / 1024 / 1024).toFixed(1) + ' MB'
 }
 
 const statusMap: Record<string, { label: string; type: string }> = {
@@ -272,7 +267,7 @@ watch(() => store.documents, (docs) => {
       <el-table-column prop="fileName" label="文件名" min-width="200" />
       <el-table-column prop="fileType" label="类型" width="70" />
       <el-table-column label="大小" width="100">
-        <template #default="{ row }">{{ formatFileSize(row.fileSize) }}</template>
+        <template #default="{ row }">{{ formatBytes(row.fileSize) }}</template>
       </el-table-column>
       <el-table-column prop="chunkCount" label="切片数" width="80" />
       <el-table-column label="状态" width="100">

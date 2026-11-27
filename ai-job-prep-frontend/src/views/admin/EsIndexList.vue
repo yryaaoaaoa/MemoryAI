@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { formatBytes } from '@/utils/format'
 import { ref, onMounted } from 'vue'
 import { useRouter } from 'vue-router'
 import { ElMessageBox, ElMessage } from 'element-plus'
@@ -30,13 +31,6 @@ async function fetchData() {
   } finally {
     loading.value = false
   }
-}
-
-function formatStorage(bytes: number): string {
-  if (bytes < 1024) return bytes + ' B'
-  if (bytes < 1024 * 1024) return (bytes / 1024).toFixed(1) + ' KB'
-  if (bytes < 1024 * 1024 * 1024) return (bytes / 1024 / 1024).toFixed(1) + ' MB'
-  return (bytes / 1024 / 1024 / 1024).toFixed(2) + ' GB'
 }
 
 function goDetail(index: string) {
@@ -93,7 +87,7 @@ onMounted(fetchData)
       </el-table-column>
       <el-table-column prop="docCount" label="文档数" width="90" />
       <el-table-column label="存储大小" width="110">
-        <template #default="{ row }">{{ formatStorage(row.storageSizeBytes) }}</template>
+        <template #default="{ row }">{{ formatBytes(row.storageSizeBytes) }}</template>
       </el-table-column>
       <el-table-column prop="numOfShards" label="主分片" width="80" />
       <el-table-column prop="numOfReplicas" label="副本数" width="80" />

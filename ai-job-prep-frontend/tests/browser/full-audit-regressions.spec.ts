@@ -176,6 +176,7 @@ test('settings cannot save defaults after a failed read and can reload server va
   })
   await page.goto('/admin/settings')
   await expect(page.getByRole('alert').filter({ hasText: '无法读取当前配置' })).toBeVisible()
+  await expect(page.locator('.el-message--error')).toHaveText('Request failed with status code 503')
   await expect(page.getByRole('button', { name: '保存配置' })).toBeDisabled()
   expect(saved).toBeUndefined()
   await page.getByRole('button', { name: '重试加载' }).click()

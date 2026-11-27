@@ -8,6 +8,7 @@ export const useInterviewStore = defineStore('interview', () => {
   const report = ref<InterviewReportDTO | null>(null)
   const loading = ref(false)
   let sessionRequest = 0
+  let reportRequest = 0
 
   async function create(req: Parameters<typeof interviewApi.createSession>[0]) {
     const request = ++sessionRequest
@@ -36,7 +37,9 @@ export const useInterviewStore = defineStore('interview', () => {
   }
 
   async function loadReport(sessionId: string) {
+    const request = ++reportRequest
     const res = await interviewApi.getReport(sessionId)
+    if (request !== reportRequest) return null
     if ('ready' in res && res.ready === false) return null
     report.value = res as InterviewReportDTO
     return report.value
@@ -44,6 +47,7 @@ export const useInterviewStore = defineStore('interview', () => {
 
   function clear() {
     sessionRequest++
+    reportRequest++
     loading.value = false
     session.value = null
     report.value = null

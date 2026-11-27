@@ -41,30 +41,34 @@ export async function connectSSE(
 
   while (true) {
     const { done, value } = await reader.read()
-    if (done) break
-
-    buffer += decoder.decode(value, { stream: true })
-    const events = buffer.split('\n\n')
+    buffer += done ? decoder.decode() : decoder.decode(value, { stream: true })
+    const events = buffer.split(/\r?\n\r?\n/)
     buffer = events.pop() || ''
+    if (done && buffer) events.push(buffer)
 
     for (const rawEvent of events) {
-      let lastEventType = ''
-      for (const line of rawEvent.split('\n')) {
+      let eventType = ''
+      const dataLines: string[] = []
+      for (const line of rawEvent.split(/\r?\n/)) {
         if (line.startsWith('event:')) {
-          lastEventType = line.slice(6).trim()
-        }
-        if (line.startsWith('data:')) {
-          const raw = line.slice(5).trim()
-          let data: unknown
-          try { data = JSON.parse(raw) } catch { continue }
-          dispatchEvent(lastEventType, data, callbacks)
-          if (lastEventType === 'error') {
-            await reader.cancel()
-            return // A failed stream must never be reported as successfully completed.
-          }
+          eventType = line.slice(6).trim()
+        } else if (line.startsWith('data:')) {
+          dataLines.push(line.slice(5).replace(/^ /, ''))
         }
       }
+      const raw = dataLines.join('\n')
+      let data: unknown
+      try { data = JSON.parse(raw) } catch {
+        if (eventType !== 'error') continue
+        data = { message: raw.trim() }
+      }
+      dispatchEvent(eventType, data, callbacks)
+      if (eventType === 'error') {
+        if (!done) await reader.cancel()
+        return
+      }
     }
+    if (done) break
   }
 
   callbacks.onDone?.()
@@ -84,10 +88,12 @@ function dispatchEvent(eventType: string, data: any, cb: SSECallbacks) {
     case 'usage':
       cb.onUsage?.(data.promptTokens, data.completionTokens, data.totalTokens)
       break
-    case 'error':
-      cb.onStatus?.(data.status || 'failed', data.message)
-      cb.onError?.(new Error(data.message))
+    case 'error': {
+      const message = data?.message || 'SSE stream failed'
+      cb.onStatus?.(data?.status || 'failed', message)
+      cb.onError?.(new Error(message))
       break
+    }
     case 'status':
       cb.onStatus?.(data.status, data.message, Number.isSafeInteger(data.messageId) && data.messageId > 0 ? data.messageId : undefined)
       break
